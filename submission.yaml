@@ -13,9 +13,10 @@
 # limitations under the License.
 
 name: ple-council-hybrid
-# 1-line model switch: google-cloud/claude-opus-5-5 (also set REASONING_EFFORT: "max")
-# or google-cloud/gemini-4-carbon (keep REASONING_EFFORT: "high")
-model_api: google-cloud/gemini-4-neon
+# Pareto-frontier target: google-cloud/gemini-4-hydrogen ($0.075/1M cache read, Gemini 4 reasoning)
+# 1-line switches: google-cloud/gemini-4-neon (max accuracy), google-cloud/gemini-3.8-flash (lowest cost),
+# or google-cloud/claude-opus-5-5 (also set REASONING_EFFORT: "max")
+model_api: google-cloud/gemini-4-hydrogen
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
