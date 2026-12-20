@@ -1,0 +1,39 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-20T11:40:56Z",
+  "harness": {
+    "name": "ple-council-hybrid",
+    "model_api": "google-cloud/gemini-4-hydrogen",
+    "tree": "4c936f00cd0856c15f56d7708c114e7be24ec94b162b0bd7d46a3bc14559fb5b",
+    "files": {
+      ".gitattributes": "100644 d54490781f078f6114527431200d5ccc9bbff751",
+      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 2292b1535ca316aaf739c0f8f9cba6dcaaf4a8a6",
+      "engineering_guard.py": "100644 dd93ca2398ea854dc60066e9249bb584ad78da8c",
+      "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
+      "serve.py": "100644 c741e36772c76857f3d271d98309f3a487cf52fd",
+      "submission.yaml": "100644 f08e48b39eea6873dba3c515d50044fab1c988e0",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
+    },
+    "commit": "c96658a4212b033e58a5975d6b5f604d250b7229",
+    "dirty": false
+  },
+  "tasks": {
+    "heat-rejection-life-cycle-cost": {
+      "run": "ple-council-hybrid-20261220-185017",
+      "trial": "heat-rejection-life-cycle-cost__nRFLWxp",
+      "ended": "ok",
+      "reward": 0.678571,
+      "tree": "4c936f00cd0856c15f56d7708c114e7be24ec94b162b0bd7d46a3bc14559fb5b",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip": "049442fc0d3db8d6f082969653dff084e3628a1e"
+      },
+      "final_message": "c3018453f2c4f2284ce629a21fd7ca7653ed865c",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
