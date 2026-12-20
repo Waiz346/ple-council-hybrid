@@ -242,8 +242,14 @@ def _audit(targets):
     import csv
     import json
     import re
+    import shutil
+    import tempfile
     import zipfile
+    from pathlib import Path
 
+    max_zip_bytes = 100 * 1024 * 1024
+    max_zip_members = 100
+    max_listed_members = 50
     office = {
         "xlsx": "xl/workbook.xml",
         "docx": "word/document.xml",
@@ -283,8 +289,9 @@ def _audit(targets):
         "java",
     }
     formula_error = re.compile(rb"#REF!|#DIV/0!|#VALUE!|#NAME\?|#N/A|#NUM!|#NULL!|Err:", re.IGNORECASE)
+    odf_msg = "Unsupported OpenDocument format; PLE graders only extract .docx/.xlsx/.pptx/.pdf/text"
 
-    def check_archive(path, fmt, issues):
+    def check_archive(path, fmt, issues, members=None, depth=0):
         if not zipfile.is_zipfile(path):
             issues.append("Invalid ZIP archive")
             return
@@ -294,8 +301,46 @@ def _audit(targets):
                 issues.append(f"Corrupt ZIP entry: {bad}")
             entries = archive.infolist()
             if fmt == "zip":
-                if not entries or not any(not e.is_dir() and e.file_size > 0 for e in entries):
+                files = [e for e in entries if not e.is_dir()]
+                if members is not None:
+                    members.extend(e.filename for e in files[:max_listed_members])
+                if not files or not any(e.file_size > 0 for e in files):
                     issues.append("ZIP contains no non-empty files")
+                    return
+                total_uncompressed = sum(e.file_size for e in files)
+                if depth > 0 or len(files) > max_zip_members or total_uncompressed > max_zip_bytes:
+                    return
+                staging = tempfile.mkdtemp(prefix="ple_zip_audit_")
+                try:
+                    extracted = 0
+                    for idx, entry in enumerate(files):
+                        mname = entry.filename
+                        mfmt = Path(mname).suffix.lower().lstrip(".")
+                        missues = []
+                        if mfmt in ("odt", "ods", "odp"):
+                            missues.append(odf_msg)
+                        elif entry.file_size == 0:
+                            missues.append("Empty file")
+                        else:
+                            mpath = Path(staging) / (f"member_{idx}.{mfmt}" if mfmt else f"member_{idx}")
+                            try:
+                                msize = 0
+                                with archive.open(entry) as src, mpath.open("wb") as dst:
+                                    while chunk := src.read(65536):
+                                        msize += len(chunk)
+                                        extracted += len(chunk)
+                                        if extracted > max_zip_bytes:
+                                            raise ValueError("ZIP uncompressed payload exceeds 100 MiB guard")
+                                        dst.write(chunk)
+                                if msize == 0:
+                                    missues.append("Empty file")
+                                else:
+                                    validate(mpath, mfmt, msize, missues, depth + 1)
+                            except Exception as exc:  # noqa: BLE001 - isolate member failures
+                                missues.append(f"{type(exc).__name__}: {exc}")
+                        issues.extend(f"zip member '{mname}': {issue}" for issue in missues)
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
                 return
             required = office[fmt]
             if required not in archive.namelist():
@@ -320,9 +365,9 @@ def _audit(targets):
     def reject_constant(value):
         raise ValueError(f"Invalid JSON constant: {value}")
 
-    def validate(path, fmt, size, issues):
+    def validate(path, fmt, size, issues, depth=0):
         if fmt in office or fmt == "zip":
-            check_archive(path, fmt, issues)
+            check_archive(path, fmt, issues, depth=depth)
         elif fmt in ("pdf", "ifc"):
             with path.open("rb") as stream:
                 head = stream.read(1024)
@@ -358,12 +403,11 @@ def _audit(targets):
     checked, all_issues = [], []
     for name, path in targets.items():
         issues = []
+        members = [] if path.suffix.lower() == ".zip" else None
         fmt = path.suffix.lower().lstrip(".")
         exists, size = False, 0
         if fmt in ("odt", "ods", "odp"):
-            issues.append(
-                "Unsupported OpenDocument format; PLE graders only extract .docx/.xlsx/.pptx/.pdf/text"
-            )
+            issues.append(odf_msg)
         try:
             exists = path.is_file()
             if not exists:
@@ -372,20 +416,23 @@ def _audit(targets):
                 size = path.stat().st_size
                 if size == 0:
                     issues.append("Empty file")
+                elif fmt == "zip":
+                    check_archive(path, fmt, issues, members=members, depth=0)
                 else:
-                    validate(path, fmt, size, issues)
+                    validate(path, fmt, size, issues, depth=0)
         except Exception as exc:  # noqa: BLE001 - isolate parser failures per deliverable
             issues.append(f"{type(exc).__name__}: {exc}")
-        checked.append(
-            {
-                "path": name,
-                "exists": exists,
-                "size": size,
-                "format": fmt,
-                "ok": not issues,
-                "issues": issues,
-            }
-        )
+        record = {
+            "path": name,
+            "exists": exists,
+            "size": size,
+            "format": fmt,
+            "ok": not issues,
+            "issues": issues,
+        }
+        if members is not None:
+            record["members"] = members
+        checked.append(record)
         all_issues.extend(f"{name}: {issue}" for issue in issues)
     return {"ok": not all_issues, "checked": checked, "issues": all_issues}
 
