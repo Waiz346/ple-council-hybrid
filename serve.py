@@ -45,6 +45,7 @@ import types
 from typing import Any
 
 import engineering_guard
+import finalist_search
 import openai
 import taskbridge
 
@@ -71,6 +72,9 @@ MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 VERIFY_MIN_TURNS = int(os.environ.get("VERIFY_MIN_TURNS", "2"))
 VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "24"))
 REPAIR_MAX_TURNS = int(os.environ.get("REPAIR_MAX_TURNS", "40"))
+ENABLE_FINALIST_CHECK = os.environ.get(
+    "ENABLE_FINALIST_CHECK", "0"
+).strip().lower() in ("1", "true", "yes", "on")
 READ_ONLY_CONCURRENCY = 6
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
@@ -104,7 +108,10 @@ PROMPT_RE = re.compile(
     r"|input token count \((\d+)\)|request contains (\d+) tokens",
     re.IGNORECASE,
 )
-VERDICT_RE = re.compile(r"^\s*VERDICT\s*:\s*(PASS|FAIL)\b", re.IGNORECASE | re.MULTILINE)
+VERDICT_RE = re.compile(
+    r"^\s*(?:[#>*_\-]+\s*)*VERDICT\s*[*_]*\s*:\s*[*_]*\s*(PASS|FAIL)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 MIN_OUTPUT = 1024  # the fewest output tokens to ask for
 # characters an unread tool result keeps, however full the context
 UNREAD_KEEP = 600
@@ -157,13 +164,26 @@ Engineering discipline for full tasks:
 every hard constraint (G = 1) before optimizing objectives (O').
 - Intake first: read the entire instruction, inspect all project files, and check all available MCP apps (email, \
 documents, spreadsheets, CAD, tracking) before designing a solution.
-- Pin requirements early: use ledger_upsert to record every hard constraint (with units, numeric bounds, and source \
-citations) and every exact required deliverable container path. Update constraint statuses (pass/fail) with \
-quantitative evidence as you verify them; pinned entries survive context compaction.
+- Pin requirements and cross-file claims early: use ledger_upsert to record every hard constraint (with units, numeric \
+bounds, and source citations), every exact required deliverable container path, linked summary/objective quantities \
+(with authoritative source_path, zip_member, cell/key locator, unit, and destinations), and required written \
+compliance decisions. Update constraint statuses (pass/fail) with quantitative evidence as you verify them; pinned \
+entries survive context compaction.
+- Document conflicts and disposition posture: resolve conflicting project documents using the contract's own order-of-\
+precedence clause first; formally issued changes (addenda, ASIs, change directives) supersede earlier contract \
+documents, while an RFI reply governs only when formally incorporated. Adopted codes set a legal minimum floor that \
+project documents may exceed but never undercut; when unresolved, apply the stricter requirement and record the \
+governing rule and open issue. For required engineering determinations and disposition memos, write the ordinary-\
+language term, verified value with units, governing threshold, and explicit decision/action in the target document \
+(plus any requested machine field); separate verified, assumed, and missing evidence and state the condition for \
+release rather than approving on assumptions.
 - Never do mental math: run python3 via bash for all numerical calculations, unit conversions, geometry/clash checks, \
-and direct cross-checks.
+and direct cross-checks. Preserve full precision until final comparisons and copy final summary tables directly from \
+the packaged deliverables on disk so zero numbers drift after edits.
 - Grader-extractable formats only: produce deliverables as .docx, .xlsx, .pptx, .pdf, .csv, .json, .py, .md, .txt, \
-.yaml, .html, .xml, .ifc, or .zip using code (python3 libraries in the container). Never produce .odt, .ods, or .odp.
+.yaml, .html, .xml, .ifc, or .zip using code (python3 libraries in the container). Never produce .odt, .ods, or .odp. \
+When writing .xlsx formulas, populate cached values or recalculate via LibreOffice when available so value-only \
+readers do not see empty cells.
 - Audit and snapshot: call audit_deliverables after writing deliverables to catch missing files, corrupt zips, Excel \
 formula errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!), invalid PDF/IFC/JSON/Python syntax, or banned formats. \
 Once feasible deliverables pass audit_deliverables, call snapshot_incumbent before optimization or major edits so \
@@ -186,8 +206,10 @@ audit_deliverables, and read-only MCP tools).{mcp}
 Audit protocol:
 1. Read the raw task instruction carefully. Do not blindly trust the constraint ledger or the worker's summary; check \
 for omitted hard constraints, unit errors, missing deliverables, wrong container paths, or unperformed MCP actions.
-2. Inspect actual source files and every deliverable on disk. Recompute critical numerical results, safety factors, \
-code checks, or file integrity with read-only python3 commands via bash whenever needed.
+2. Inspect actual source files and every deliverable on disk. Recompute critical numerical results, thin-margin hard \
+constraints, safety factors, code checks, or file integrity with read-only python3 commands via bash whenever needed. \
+Confirm that every number quoted in memos, schedules, and the worker's summary matches its authoritative source cell \
+or file, and that required determinations state the term, value/units, threshold, and decision in ordinary language.
 3. Verify that all deterministic audit checks pass (no corrupt archives, no Excel formula error tokens, valid PDF/IFC/\
 JSON/Python, no .odt/.ods/.odp files) and that every hard constraint (G = 1) is satisfied.
 4. End your response with a final line containing exactly:
@@ -391,25 +413,35 @@ def visible(text: str) -> str:
   return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.DOTALL).strip()
 
 
-def parse_verifier_verdict(text: str) -> bool:
-  """Parses a Blind Verifier reply into a boolean pass/fail verdict.
+def parse_verifier_verdict_status(text: str) -> str:
+  """Parses a Blind Verifier reply into 'pass', 'fail', or 'indeterminate'.
 
-  Returns `False` only when an explicit `VERDICT: FAIL` (as the final verdict
-  line) or bare `FAIL` response is present; `VERDICT: PASS`, bare `PASS`, or
-  non-verifier fallback replies without an explicit `FAIL` are treated as pass
-  so mock/non-verifier endpoints never infinite-loop.
+  An empty, truncated, or ambiguous reply without an explicit `VERDICT: PASS`
+  or bare `PASS` returns `'indeterminate'` and never certifies success.
 
   Args:
     text: Visible reply string produced by the Blind Verifier.
 
   Returns:
-    `True` if the verifier passed, `False` if it reported `FAIL`.
+    `'pass'`, `'fail'`, or `'indeterminate'`.
   """
-  cleaned = (text or "").strip()
+  cleaned = visible(text or "").strip()
+  if not cleaned:
+    return "indeterminate"
   matches = VERDICT_RE.findall(cleaned)
   if matches:
-    return matches[-1].upper() == "PASS"
-  return cleaned.upper() != "FAIL"
+    return "pass" if matches[-1].upper() == "PASS" else "fail"
+  bare = cleaned.strip("*_#>- \t").upper()
+  if bare == "PASS":
+    return "pass"
+  if bare == "FAIL":
+    return "fail"
+  return "indeterminate"
+
+
+def parse_verifier_verdict(text: str) -> bool:
+  """Returns `True` only when the Blind Verifier explicitly certified `PASS`."""
+  return parse_verifier_verdict_status(text) == "pass"
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
@@ -888,6 +920,13 @@ class Agent:
         session_id=str(session.task.get("session") or "default"),
         workdir=session.workdir,
     )
+    self._finalist_enabled = bool(
+        not read_only
+        and ENABLE_FINALIST_CHECK
+        and finalist_search.is_constrained_optimization_task(
+            getattr(session, "instruction", "")
+        )
+    )
     if read_only:
       self.tools = [
           t for t in TOOLS if t["function"]["name"] in ("bash", "read_file")
@@ -898,6 +937,8 @@ class Agent:
       ]
     else:
       self.tools = list(TOOLS) + list(engineering_guard.GUARD_TOOL_SPECS)
+      if self._finalist_enabled:
+        self.tools += list(finalist_search.FINALIST_TOOL_SPECS)
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self._shared_mcp = shared_mcp
     self.messages: list[dict[str, Any]] = []
@@ -951,25 +992,28 @@ class Agent:
     """Runs the primary worker loop until the initial deliverable answer."""
     mcp = await self.connect_mcp()
     left = self._init_finish_margin()
+    sys_prompt = SYSTEM.format(
+        workdir=self.session.workdir,
+        mcp=mcp,
+        minutes=int(left / 60) if left else "unlimited",
+    )
+    if self._finalist_enabled:
+      sys_prompt += finalist_search.FINALIST_SYSTEM_ADDENDUM
     self.messages = [
-        {
-            "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp,
-                minutes=int(left / 60) if left else "unlimited",
-            ),
-        },
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": self.session.instruction},
     ]
     return await self._loop(max_turns=max_turns, update_final=True)
 
   async def continue_with_prompt(
-      self, prompt: str, max_turns: int | None = None
+      self,
+      prompt: str,
+      max_turns: int | None = None,
+      update_final: bool = False,
   ) -> str:
-    """Continues the existing conversation with a bounded repair prompt."""
+    """Continues the existing conversation with a bounded staged repair prompt."""
     self.append_user(prompt)
-    return await self._loop(max_turns=max_turns, update_final=True)
+    return await self._loop(max_turns=max_turns, update_final=update_final)
 
   async def run_verifier(
       self, prompt: str, max_turns: int | None = None
@@ -1089,7 +1133,7 @@ class Agent:
     mutating/irreversible MCP tools) run strictly sequentially in emission
     order.
     """
-    items = list(zip(reply.calls.values(), arguments))
+    items = list(zip(reply.calls.values(), arguments, strict=True))
 
     async def _run_one(
         call: dict[str, Any], args: dict[str, Any] | str, gated: bool
@@ -1124,7 +1168,7 @@ class Agent:
           )
         else:
           results = [await _run_one(call, args, gated=True)]
-        for (c, _), res in zip(batch, results):
+        for (c, _), res in zip(batch, results, strict=True):
           self.messages.append(
               {"role": "tool", "tool_call_id": c["id"], "content": res}
           )
@@ -1652,6 +1696,14 @@ class Agent:
                 self.session, self.guard_state, name, args
             )
         )
+      if self._finalist_enabled and finalist_search.is_finalist_tool(name):
+        if self.read_only:
+          return f"error: verifier is read-only; cannot call {name}"
+        return clip(
+            await finalist_search.handle_finalist_tool(
+                self.session, self.guard_state, args
+            )
+        )
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
         args = json.loads(args) if isinstance(args, str) else args
@@ -1911,6 +1963,7 @@ def _build_verifier_prompt(
     summary: str,
     guard_state: engineering_guard.GuardState,
     audit: dict[str, Any],
+    claims: dict[str, Any],
     written_files: set[str],
     round_idx: int,
 ) -> str:
@@ -1922,6 +1975,12 @@ def _build_verifier_prompt(
       if guard_state.irreversible_mcp_calls
       else "(none)"
   )
+  claim_block = ""
+  if guard_state.quantities or guard_state.decisions:
+    claim_block = (
+        "=== DETERMINISTIC CLAIM RECONCILIATION ===\n"
+        f"{json.dumps({k: v for k, v in claims.items() if k != 'all_issues'}, ensure_ascii=False, indent=2)}\n\n"
+    )
   return (
       f"Verification round {round_idx} of {MAX_VERIFY_ROUNDS}.\n\n"
       "=== RAW TASK INSTRUCTION ===\n"
@@ -1936,6 +1995,7 @@ def _build_verifier_prompt(
       f"{irreversible}\n\n"
       "=== DETERMINISTIC AUDIT RESULT ===\n"
       f"{json.dumps(audit, ensure_ascii=False, indent=2)}\n\n"
+      f"{claim_block}"
       "Independently audit the actual deliverables on disk against the raw task "
       "instruction. End with VERDICT: PASS or VERDICT: FAIL followed by "
       "numbered actionable defects."
@@ -1943,10 +2003,15 @@ def _build_verifier_prompt(
 
 
 def _build_repair_prompt(
-    audit: dict[str, Any], verdict_text: str, round_idx: int
+    audit: dict[str, Any],
+    claims: dict[str, Any],
+    verdict_text: str,
+    round_idx: int,
 ) -> str:
   """Constructs the bounded repair prompt returned to the Worker."""
-  audit_issues = audit.get("issues") or []
+  audit_issues = (audit.get("issues") or [])[:5]
+  audit_warnings = (audit.get("warnings") or [])[:3]
+  claim_issues = (claims.get("issues") or [])[:5]
   parts = [
       (
           f"Independent verification round {round_idx} reported defects that"
@@ -1958,19 +2023,221 @@ def _build_repair_prompt(
         "Deterministic deliverable audit issues:\n"
         + "\n".join(f"- {issue}" for issue in audit_issues)
     )
+  if claim_issues:
+    parts.append(
+        "Cross-file quantity/decision mismatches (top 5):\n"
+        + "\n".join(f"- {issue}" for issue in claim_issues)
+    )
+  if audit_warnings:
+    parts.append(
+        "Deliverable warnings (advisory):\n"
+        + "\n".join(f"- {warn}" for warn in audit_warnings)
+    )
   if verdict_text:
     parts.append(f"Blind Verifier report:\n{verdict_text}")
   parts.append(
       "Fix every defect directly on disk (recompute values with python3 if "
       "numerical), verify every deliverable with audit_deliverables, update "
       "ledger_upsert statuses, and reply without calling a tool with your "
-      "updated final summary."
+      "updated final summary matching the final packaged files."
   )
   return "\n\n".join(parts)
 
 
+def _qualify_unresolved_claims(summary: str, claims: dict[str, Any]) -> str:
+  """Qualifies unresolved claim discrepancies when time/rounds are exhausted."""
+  issues = claims.get("issues") or []
+  if not issues:
+    return summary
+  table = engineering_guard.render_verified_quantities_table(claims)
+  lines = [
+      summary.rstrip(),
+      "",
+      "### Verified File Reconciliation Note",
+      (
+          "The packaged deliverable files remain authoritative where summary text"
+          " could not be re-synchronized before timeout:"
+      ),
+  ]
+  for item in issues[:5]:
+    lines.append(f"- {item}")
+  if table:
+    lines.extend(["", table])
+  return "\n".join(lines).strip()
+
+
+def _format_failed_restore_summary(
+    base_summary: str,
+    restore_result: dict[str, Any],
+    rescan_audit: dict[str, Any],
+) -> str:
+  """Reports actual on-disk verification status after a failed or partial restore."""
+  restore_issues = restore_result.get("issues") or [
+      restore_result.get("reason", "restore incomplete")
+  ]
+  unverified = rescan_audit.get("issues") or []
+  checked_ok = [
+      item["path"]
+      for item in (rescan_audit.get("checked") or [])
+      if item.get("ok")
+  ]
+  lines = [
+      base_summary.rstrip(),
+      "",
+      "### Unverified Deliverable Status",
+      (
+          "Warning: automatic rollback to the pre-repair snapshot did not complete."
+          " Deliverable files were rescanned directly on disk:"
+      ),
+      f"- Verified readable files: {', '.join(checked_ok) if checked_ok else 'none'}",
+      f"- Rollback errors: {'; '.join(str(x) for x in restore_issues[:5])}",
+  ]
+  if unverified:
+    lines.append(
+        f"- Remaining unverified file issues: {'; '.join(str(x) for x in unverified[:5])}"
+    )
+  return "\n".join(lines).strip()
+
+
+def _effective_target_paths(
+    session: Any,
+    worker: Agent,
+    guard_state: engineering_guard.GuardState,
+) -> list[str]:
+  """Returns deliverables to audit/snapshot, falling back to written_files when exec exists."""
+  if guard_state.deliverables:
+    return list(guard_state.deliverables)
+  if hasattr(session, "exec") and worker.written_files:
+    return sorted(worker.written_files)
+  return []
+
+
+async def _finalize_post_repair(
+    session: taskbridge.Session,
+    worker: Agent,
+    guard_state: engineering_guard.GuardState,
+    pre_repair_bundle: dict[str, Any],
+    candidate_summary: str,
+    round_label: str,
+    is_final_round: bool,
+    repair_completed: bool = True,
+) -> str:
+  """Validates staged repair output, committing on pass or restoring paired state on failure."""
+  target_paths = _effective_target_paths(session, worker, guard_state)
+  explicit_paths = None if guard_state.deliverables else (target_paths or None)
+  if target_paths:
+    audit_after = (
+        await engineering_guard.audit_deliverables_direct(session, guard_state)
+        if explicit_paths is None
+        else await engineering_guard.audit_deliverables_direct(
+            session, guard_state, explicit_paths
+        )
+    )
+  else:
+    audit_after = {
+        "ok": True,
+        "checked": [],
+        "issues": [],
+        "warnings": [],
+        "skipped": [],
+    }
+  await session.log(
+      f"[{round_label}] post-repair audit"
+      f" ok={audit_after.get('ok')}"
+      f" completed={repair_completed}"
+      f" issues={len(audit_after.get('issues') or [])}"
+  )
+
+  if not repair_completed or not audit_after.get("ok"):
+    failure_issues = list(audit_after.get("issues") or [])
+    if not repair_completed and not failure_issues:
+      failure_issues.append("repair pass interrupted before producing a verified summary")
+    if guard_state.has_snapshot:
+      restored = await engineering_guard.restore_incumbent(
+          session, guard_state
+      )
+      restored_set = set(restored.get("restored") or [])
+      expected_set = set(pre_repair_bundle.get("deliverables") or target_paths)
+      full_coverage = bool(restored.get("ok")) and (
+          not expected_set or expected_set <= restored_set
+      )
+      await session.log(
+          f"[guard] rollback restore_incumbent: ok={restored.get('ok')}"
+          f" full_coverage={full_coverage}"
+          f" restored={restored.get('restored', [])}"
+      )
+      if full_coverage:
+        paired_summary = await engineering_guard.apply_state_bundle(
+            session, guard_state, pre_repair_bundle
+        )
+        if is_final_round and (guard_state.quantities or guard_state.decisions):
+          claims_restored = await engineering_guard.reconcile_claims(
+              session, guard_state, paired_summary, max_issues=5
+          )
+          if not claims_restored.get("ok"):
+            paired_summary = _qualify_unresolved_claims(
+                paired_summary, claims_restored
+            )
+        session.final_message = paired_summary
+        worker.append_user(
+            "Notice: post-repair check failed "
+            f"({json.dumps(failure_issues)}). "
+            "Deliverables and summary were restored from the verified "
+            "pre-repair incumbent snapshot."
+        )
+        return paired_summary
+      rescan = (
+          await engineering_guard.audit_deliverables_direct(session, guard_state)
+          if explicit_paths is None
+          else await engineering_guard.audit_deliverables_direct(
+              session, guard_state, explicit_paths
+          )
+      )
+      restore_err = dict(restored)
+      if restored.get("ok") and not full_coverage:
+        missing_cov = sorted(expected_set - restored_set)
+        restore_err["issues"] = [
+            f"partial snapshot coverage; unbacked files: {', '.join(missing_cov)}"
+        ]
+      degraded = _format_failed_restore_summary(
+          candidate_summary or pre_repair_bundle.get("summary", ""),
+          restore_err,
+          rescan,
+      )
+      session.final_message = degraded
+      worker.append_user(
+          "Notice: post-repair check failed and rollback restoration was "
+          f"incomplete ({json.dumps(restore_err.get('issues') or [])}); "
+          f"current on-disk issues: {json.dumps(rescan.get('issues') or [])}."
+      )
+      return degraded
+
+    degraded = _format_failed_restore_summary(
+        candidate_summary,
+        {"issues": ["no verified pre-repair snapshot available"]},
+        {**audit_after, "issues": failure_issues},
+    )
+    session.final_message = degraded
+    return degraded
+
+  if guard_state.has_repair_candidate:
+    await engineering_guard.promote_repair_snapshot(session, guard_state)
+
+  if guard_state.quantities or guard_state.decisions:
+    claims_after = await engineering_guard.reconcile_claims(
+        session, guard_state, candidate_summary, max_issues=5
+    )
+    if not claims_after.get("ok") and is_final_round:
+      candidate_summary = _qualify_unresolved_claims(
+          candidate_summary, claims_after
+      )
+
+  session.final_message = candidate_summary
+  return candidate_summary
+
+
 async def solve(session: taskbridge.Session) -> str:
-  """Runs Worker + Fresh-Context Blind Verifier + Rollback Repair loop."""
+  """Runs Worker + Claim Reconciliation + Blind Verifier + Paired Rollback loop."""
   print(
       f"task: workdir {session.workdir}, model {MODEL},"
       f" {len(session.mcp_servers)} MCP server(s)",
@@ -1984,32 +2251,129 @@ async def solve(session: taskbridge.Session) -> str:
   summary = await worker.run()
   if summary:
     session.final_message = summary
+  else:
+    summary = session.final_message
 
   skip, reason = _should_skip_verification(session, worker, guard_state)
   if skip:
     await session.log(f"[verify] skipped: {reason}")
+    if "do not create any other files" not in session.instruction.lower() and (
+        guard_state.quantities or guard_state.decisions
+    ):
+      claims = await engineering_guard.reconcile_claims(
+          session, guard_state, summary, max_issues=5
+      )
+      if not claims.get("ok"):
+        left = session.time_left()
+        if MAX_VERIFY_ROUNDS > 0 and (
+            left is None or left >= worker.finish_margin + 60
+        ):
+          target_pre = _effective_target_paths(session, worker, guard_state)
+          audit_pre = (
+              (
+                  await engineering_guard.audit_deliverables_direct(
+                      session, guard_state
+                  )
+                  if guard_state.deliverables
+                  else await engineering_guard.audit_deliverables_direct(
+                      session, guard_state, target_pre
+                  )
+              )
+              if target_pre
+              else {"ok": True, "checked": [], "issues": []}
+          )
+          if audit_pre.get("ok") and target_pre:
+            if guard_state.deliverables:
+              await engineering_guard.snapshot_incumbent_direct(
+                  session, guard_state
+              )
+            else:
+              await engineering_guard.snapshot_incumbent_direct(
+                  session, guard_state, target_pre
+              )
+          pre_bundle = engineering_guard.capture_state_bundle(
+              guard_state, summary
+          )
+          repair_prompt = _build_repair_prompt(audit_pre, claims, "", 1)
+          guard_state.in_repair = True
+          try:
+            repaired = await worker.continue_with_prompt(
+                repair_prompt,
+                max_turns=REPAIR_MAX_TURNS,
+                update_final=False,
+            )
+          except (OutOfTime, CutOff, openai.OpenAIError, StreamCut):
+            repaired = ""
+          finally:
+            guard_state.in_repair = False
+          done_ok = bool(repaired and repaired.strip())
+          summary = await _finalize_post_repair(
+              session,
+              worker,
+              guard_state,
+              pre_bundle,
+              repaired if done_ok else summary,
+              "claim-sync",
+              is_final_round=True,
+              repair_completed=done_ok,
+          )
+        else:
+          summary = _qualify_unresolved_claims(summary, claims)
+          session.final_message = summary
     return summary or session.final_message
 
   min_verify_time = max(240.0, worker.finish_margin * 2.5)
+  incumbent_claims_ok = False
+  saved_bundle: dict[str, Any] | None = None
   for round_idx in range(1, MAX_VERIFY_ROUNDS + 1):
     left = session.time_left()
     if left is not None and left < min_verify_time:
       await session.log(
           f"[verify] stopping before round {round_idx}: {int(left)}s left"
       )
+      if guard_state.quantities or guard_state.decisions:
+        claims_late = await engineering_guard.reconcile_claims(
+            session, guard_state, summary, max_issues=5
+        )
+        if not claims_late.get("ok"):
+          summary = _qualify_unresolved_claims(summary, claims_late)
+          session.final_message = summary
       break
 
-    if guard_state.deliverables:
-      audit = await engineering_guard.audit_deliverables_direct(
-          session, guard_state
+    target_paths = _effective_target_paths(session, worker, guard_state)
+    if target_paths:
+      audit = (
+          await engineering_guard.audit_deliverables_direct(
+              session, guard_state
+          )
+          if guard_state.deliverables
+          else await engineering_guard.audit_deliverables_direct(
+              session, guard_state, target_paths
+          )
       )
     else:
-      audit = {"ok": True, "checked": [], "issues": []}
+      audit = {
+          "ok": True,
+          "checked": [],
+          "issues": [],
+          "warnings": [],
+          "skipped": [],
+      }
     audit_ok = bool(audit.get("ok", True))
+
+    if guard_state.quantities or guard_state.decisions:
+      claims = await engineering_guard.reconcile_claims(
+          session, guard_state, summary, max_issues=5
+      )
+    else:
+      claims = {"ok": True, "issues": [], "warnings": [], "counts": {}}
+    claims_ok = bool(claims.get("ok", True))
+
     await session.log(
         f"[verify round {round_idx}/{MAX_VERIFY_ROUNDS}] audit"
         f" ok={audit_ok} checked={len(audit.get('checked') or [])}"
         f" issues={len(audit.get('issues') or [])}"
+        f" claims_ok={claims_ok}"
     )
 
     verifier = Agent(
@@ -2020,76 +2384,115 @@ async def solve(session: taskbridge.Session) -> str:
     )
     verifier.inherit_transport(worker)
     verify_prompt = _build_verifier_prompt(
-        session, summary, guard_state, audit, worker.written_files, round_idx
+        session,
+        summary,
+        guard_state,
+        audit,
+        claims,
+        worker.written_files,
+        round_idx,
     )
     try:
       verdict_text = await verifier.run_verifier(
           verify_prompt, max_turns=VERIFY_MAX_TURNS
       )
+      worker.inherit_transport(verifier)
+      verdict_status = parse_verifier_verdict_status(verdict_text)
     except (OutOfTime, CutOff, openai.OpenAIError, StreamCut) as exc:
       await session.log(
           f"[verify round {round_idx}] verifier call failed ({str(exc)[:200]})"
       )
-      break
-    worker.inherit_transport(verifier)
+      verdict_text = ""
+      verdict_status = "indeterminate"
 
-    verifier_passed = parse_verifier_verdict(verdict_text)
-    if verifier_passed and (not guard_state.deliverables or audit_ok):
+    if (
+        verdict_status == "pass"
+        and (not target_paths or audit_ok)
+        and claims_ok
+    ):
       await session.log(f"[verify round {round_idx}] VERDICT: PASS")
       break
 
+    if (
+        verdict_status == "indeterminate"
+        and (not target_paths or audit_ok)
+        and claims_ok
+    ):
+      await session.log(
+          f"[verify round {round_idx}] VERDICT: INDETERMINATE"
+          " (preserving last verified answer without blind repair)"
+      )
+      break
+
     await session.log(
-        f"[verify round {round_idx}] VERDICT: FAIL"
-        f" (verifier_passed={verifier_passed}, audit_ok={audit_ok})"
+        f"[verify round {round_idx}] VERDICT: {verdict_status.upper()}"
+        f" (audit_ok={audit_ok}, claims_ok={claims_ok})"
     )
 
-    if audit_ok and guard_state.deliverables:
-      snap = await engineering_guard.snapshot_incumbent_direct(
-          session, guard_state
+    can_promote_snapshot = audit_ok and (
+        saved_bundle is None or claims_ok or not incumbent_claims_ok
+    )
+    if can_promote_snapshot and target_paths:
+      snap = (
+          await engineering_guard.snapshot_incumbent_direct(
+              session, guard_state
+          )
+          if guard_state.deliverables
+          else await engineering_guard.snapshot_incumbent_direct(
+              session, guard_state, target_paths
+          )
       )
       await session.log(
           f"[guard] pre-repair snapshot: ok={snap.get('ok')}"
           f" reason={snap.get('reason', '')}"
       )
+    if can_promote_snapshot or saved_bundle is None:
+      saved_bundle = engineering_guard.capture_state_bundle(
+          guard_state, summary
+      )
+      if audit_ok and claims_ok:
+        incumbent_claims_ok = True
+    pre_repair_bundle = saved_bundle
 
     left = session.time_left()
     if left is not None and left < worker.finish_margin + 60:
       await session.log(
           f"[verify round {round_idx}] skipping repair: {int(left)}s left"
       )
+      if not claims_ok:
+        summary = _qualify_unresolved_claims(summary, claims)
+        session.final_message = summary
       break
 
-    repair_prompt = _build_repair_prompt(audit, verdict_text, round_idx)
-    repaired = await worker.continue_with_prompt(
-        repair_prompt, max_turns=REPAIR_MAX_TURNS
+    repair_prompt = _build_repair_prompt(
+        audit,
+        claims,
+        verdict_text if verdict_status == "fail" else "",
+        round_idx,
     )
-    if repaired:
-      summary = repaired
-      session.final_message = summary
+    guard_state.in_repair = True
+    try:
+      repaired = await worker.continue_with_prompt(
+          repair_prompt,
+          max_turns=REPAIR_MAX_TURNS,
+          update_final=False,
+      )
+    except (OutOfTime, CutOff, openai.OpenAIError, StreamCut):
+      repaired = ""
+    finally:
+      guard_state.in_repair = False
 
-    if guard_state.deliverables:
-      audit_after = await engineering_guard.audit_deliverables_direct(
-          session, guard_state
-      )
-      await session.log(
-          f"[verify round {round_idx}] post-repair audit"
-          f" ok={audit_after.get('ok')}"
-          f" issues={len(audit_after.get('issues') or [])}"
-      )
-      if not audit_after.get("ok") and guard_state.has_snapshot:
-        restored = await engineering_guard.restore_incumbent(
-            session, guard_state
-        )
-        await session.log(
-            f"[guard] rollback restore_incumbent: ok={restored.get('ok')}"
-            f" restored={restored.get('restored', [])}"
-        )
-        worker.append_user(
-            "Notice: post-repair audit_deliverables failed with issues "
-            f"{json.dumps(audit_after.get('issues') or [])}. "
-            "Deliverables were restored from the last verified incumbent "
-            "snapshot."
-        )
+    done_ok = bool(repaired and repaired.strip())
+    summary = await _finalize_post_repair(
+        session,
+        worker,
+        guard_state,
+        pre_repair_bundle,
+        repaired if done_ok else summary,
+        f"verify round {round_idx}",
+        is_final_round=(round_idx == MAX_VERIFY_ROUNDS),
+        repair_completed=done_ok,
+    )
 
   return summary or session.final_message
 
