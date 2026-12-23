@@ -463,6 +463,8 @@ def run_checkpointed_finalist_search(
         raise ValueError("direction must be 'min' or 'max'")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
+    if eval_budget <= 0:
+        raise ValueError("eval_budget must be positive")
 
     state: dict[str, Any] = {
         "completed_batches": [],
@@ -499,12 +501,15 @@ def run_checkpointed_finalist_search(
     completed_set = set(state["completed_batches"])
     seen_coarse_ids = {str(r.get("id", "")) for r in state["coarse_records"]}
     cap_finalists = max(1, int(max_finalists))
-    reserve_for_finalists = (
-        min(3, max(1, eval_budget // 5))
-        if cap_finalists <= 3
-        else min(cap_finalists, max(1, eval_budget // 2))
-    )
-    coarse_limit = max(1, eval_budget - reserve_for_finalists)
+    if eval_budget < 2:
+        coarse_limit = eval_budget
+    else:
+        reserve_for_finalists = (
+            min(3, max(1, eval_budget // 5))
+            if cap_finalists <= 3
+            else min(cap_finalists, max(1, eval_budget // 2))
+        )
+        coarse_limit = max(1, eval_budget - reserve_for_finalists)
 
     for bidx in range(total_batches):
         if bidx in completed_set:
@@ -574,7 +579,7 @@ def run_checkpointed_finalist_search(
         sig = _rounded_signature(fin, problem.rounding)
         if sig in checked_sigs:
             continue
-        if state["evaluated_count"] >= eval_budget and verified_finalists:
+        if state["evaluated_count"] >= eval_budget:
             break
         rounded_in = round_design_inputs(fin["inputs"], problem.rounding)
         ind_metrics = independent_eval_fn(rounded_in)
@@ -716,7 +721,11 @@ def run_checkpointed_finalist_search(
     refinement_ran = False
     stop_reason = "advantage_exceeds_discrepancy_and_interior"
     if anchor_cand is None:
-        stop_reason = "no_candidates_evaluated"
+        stop_reason = (
+            "budget_exhausted_before_finalist_verification"
+            if state["coarse_records"]
+            else "no_candidates_evaluated"
+        )
     elif not should_refine:
         stop_reason = (
             "budget_exhausted_before_refinement"
@@ -1248,10 +1257,6 @@ async def handle_finalist_tool(
                     else (merged.get("finalists") or [])
                 )
             )
-            any_recomputed = any(
-                isinstance(r, dict) and _is_finite_number(r.get("recomputed_objective"))
-                for r in raw_records
-            )
             valid_records: list[dict[str, Any]] = []
             for idx, rec in enumerate(raw_records):
                 if not isinstance(rec, dict):
@@ -1268,12 +1273,40 @@ async def handle_finalist_tool(
                         {"id": cid, "reason": "missing_evaluated_objective"}
                     )
                     continue
-                if any_recomputed and not has_recomp:
+                if not has_recomp:
                     rejected_candidates.append(
                         {"id": cid, "reason": "missing_recomputed_objective"}
                     )
                     continue
-                valid_records.append(rec)
+                if not has_coarse:
+                    rejected_candidates.append(
+                        {"id": cid, "reason": "missing_coarse_objective"}
+                    )
+                    continue
+                rec_metrics_src = (
+                    rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
+                )
+                extra_metrics = {
+                    str(mk): float(mv)
+                    for mk, mv in rec_metrics_src.items()
+                    if _is_finite_number(mv)
+                }
+                for ck in explicit_constraints:
+                    if ck not in extra_metrics and _is_finite_number(rec.get(ck)):
+                        extra_metrics[ck] = float(rec[ck])
+                if explicit_constraints:
+                    missing_cks = sorted(
+                        ck for ck in explicit_constraints if ck not in extra_metrics
+                    )
+                    if missing_cks:
+                        rejected_candidates.append(
+                            {
+                                "id": cid,
+                                "reason": f"missing_constraint_metrics:{','.join(missing_cks)}",
+                            }
+                        )
+                        continue
+                valid_records.append({**rec, "_validated_metrics": extra_metrics})
 
             problem = OptimizationProblem(
                 direction=direction,
@@ -1298,45 +1331,20 @@ async def handle_finalist_tool(
                 )
                 clean_user_inp = copy.deepcopy(raw_inp) if raw_inp is not None else {}
                 inp = {**clean_user_inp, "_ple_cid": cid}
-                c_obj = (
-                    float(rec["coarse_objective"])
-                    if _is_finite_number(rec.get("coarse_objective"))
-                    else float(rec["recomputed_objective"])
-                )
-                r_obj = (
-                    float(rec["recomputed_objective"])
-                    if _is_finite_number(rec.get("recomputed_objective"))
-                    else c_obj
-                )
+                c_obj = float(rec["coarse_objective"])
+                r_obj = float(rec["recomputed_objective"])
                 cap = (
                     float(rec[tiebreak_cost_key])
                     if _is_finite_number(rec.get(tiebreak_cost_key))
                     else None
                 )
-                rec_metrics_src = (
-                    rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
-                )
-                extra_metrics = {
-                    str(mk): float(mv)
-                    for mk, mv in rec_metrics_src.items()
-                    if _is_finite_number(mv)
-                }
-                for ck in explicit_constraints:
-                    if ck not in extra_metrics and _is_finite_number(rec.get(ck)):
-                        extra_metrics[ck] = float(rec[ck])
-                applicable_constraints = {
-                    ck: cv
-                    for ck, cv in explicit_constraints.items()
-                    if ck in extra_metrics
-                }
+                extra_metrics = dict(rec.get("_validated_metrics") or {})
                 metric_ok = (
-                    check_feasibility(extra_metrics, applicable_constraints)[0]
-                    if applicable_constraints
+                    check_feasibility(extra_metrics, explicit_constraints)[0]
+                    if explicit_constraints
                     else True
                 )
-                if applicable_constraints and len(applicable_constraints) == len(
-                    explicit_constraints
-                ):
+                if explicit_constraints:
                     is_feas = metric_ok and (rec.get("hard_feasible") is not False)
                 else:
                     is_feas = metric_ok and (rec.get("hard_feasible") is True)

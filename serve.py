@@ -112,7 +112,7 @@ _FENCED_BLOCK_RE = re.compile(
     r"```.*?(?:```|$)|~~~.*?(?:~~~|$)", re.DOTALL
 )
 VERDICT_LINE_RE = re.compile(
-    r"^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)*(?:[*_`]+\s*)*VERDICT\s*[*_`]*\s*:\s*(.+?)\s*$",
+    r"^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)*(?:[*_`]+\s*)*VERDICT\s*[*_`]*\s*:\s*(.*?)\s*$",
     re.IGNORECASE,
 )
 _VERDICT_TOKEN_RE = re.compile(
@@ -126,12 +126,26 @@ _AMBIGUOUS_TAIL_RE = re.compile(
     r"|\||\?",
     re.IGNORECASE,
 )
-_FAIL_WORD_RE = re.compile(r"\b(?:fail|failed|failure|failures)\b", re.IGNORECASE)
+_PASS_FLIPFLOP_RE = re.compile(
+    r"\b(?:wait|actually|correction)\b.*\bfail\b",
+    re.IGNORECASE,
+)
+_QUALIFIED_PASS_RE = re.compile(
+    r"\b(?:conditional|contingent|provisional|partial|qualified|subject\s+to|pending|"
+    r"provided\s+that|assuming|unless|except|after\s+\w+ing|"
+    r"once\s+(?:fixed|corrected|updated|recomputed))\b",
+    re.IGNORECASE,
+)
+_FAIL_WORD_RE = re.compile(
+    r"\b(?:fail|fails|failed|failing|failure|failures|defect|defects|violation|violations|"
+    r"error|errors|invalid|incorrect|wrong)\b",
+    re.IGNORECASE,
+)
 _NEGATED_FAIL_PREFIX_RE = re.compile(
     r"\b(?:0|zero|no|none|without|not)\s+(?:\w+\s+){0,2}$",
     re.IGNORECASE,
 )
-_PASS_WORD_RE = re.compile(r"\b(?:pass|passed)\b", re.IGNORECASE)
+_PASS_WORD_RE = re.compile(r"\b(?:pass|passes|passed)\b", re.IGNORECASE)
 _NEGATED_PASS_PREFIX_RE = re.compile(
     r"(?:not|no|never|failed\s+to|fails\s+to|unable\s+to|cannot|can't|didn't|did\s+not|does\s+not|doesn't)\s+(?:\w+\s+){0,1}$",
     re.IGNORECASE,
@@ -475,9 +489,15 @@ def parse_verifier_verdict_status(text: str) -> str:
       if _AMBIGUOUS_TAIL_RE.search(tail):
         return "indeterminate"
       if token == "PASS":
-        for fm in _FAIL_WORD_RE.finditer(tail):
-          if not _NEGATED_FAIL_PREFIX_RE.search(tail[: fm.start()]):
-            return "indeterminate"
+        if _PASS_FLIPFLOP_RE.search(tail):
+          return "indeterminate"
+        if _QUALIFIED_PASS_RE.search(tail):
+          token = "FAIL"
+        else:
+          for fm in _FAIL_WORD_RE.finditer(tail):
+            if not _NEGATED_FAIL_PREFIX_RE.search(tail[: fm.start()]):
+              token = "FAIL"
+              break
       else:
         for pm in _PASS_WORD_RE.finditer(tail):
           if not _NEGATED_PASS_PREFIX_RE.search(tail[: pm.start()]):
@@ -2242,12 +2262,24 @@ async def _prepare_pre_repair_bundle(
             f"[guard] pre-repair snapshot: ok={snap.get('ok')}"
             f" reason={snap.get('reason', '')}"
         )
-      same_as_existing_backup = (
-          guard_state.has_snapshot
-          and bool(audit_digests)
-          and audit_digests == guard_state.snapshot_digests
+      snap_digests = dict(
+          snap.get("digests") or guard_state.snapshot_digests or {}
       )
-      if snap.get("ok") or same_as_existing_backup:
+      has_any_digests = bool(audit_digests) or bool(snap_digests)
+      digests_verified = (
+          bool(audit_digests)
+          and bool(snap_digests)
+          and snap_digests == audit_digests
+      )
+      same_as_existing_backup = guard_state.has_snapshot and digests_verified
+      if has_any_digests:
+        can_pair_summary = (
+            bool(snap.get("ok")) or same_as_existing_backup
+        ) and digests_verified
+      else:
+        # Unit-test mocks without byte files/digests
+        can_pair_summary = bool(snap.get("ok"))
+      if can_pair_summary:
         return engineering_guard.capture_state_bundle(
             guard_state,
             summary,
@@ -2471,6 +2503,65 @@ async def _finalize_post_repair(
   return candidate_summary
 
 
+async def _recover_or_disclose_failed_audit_on_low_time(
+    session: taskbridge.Session,
+    worker: Agent,
+    guard_state: engineering_guard.GuardState,
+    pre_repair_bundle: dict[str, Any] | None,
+    current_summary: str,
+    audit: dict[str, Any],
+    round_label: str,
+) -> str:
+  """Restores a verified snapshot or discloses failed audit checks when repair time is low."""
+  left = session.time_left()
+  bundle = (
+      pre_repair_bundle
+      if pre_repair_bundle is not None
+      else (
+          guard_state.incumbent_bundle
+          if guard_state.incumbent_bundle is not None
+          else engineering_guard.capture_state_bundle(
+              guard_state, "", summary_verified=False, claims_ok=False
+          )
+      )
+  )
+  if guard_state.has_snapshot and (left is None or left >= 5):
+    return await _finalize_post_repair(
+        session,
+        worker,
+        guard_state,
+        bundle,
+        current_summary,
+        round_label,
+        is_final_round=True,
+        repair_completed=False,
+    )
+  readable_paths = [
+      item["path"]
+      for item in (audit.get("checked") or [])
+      if item.get("ok")
+  ]
+  disk_facts = (
+      await engineering_guard.extract_readable_facts_summary(
+          session, guard_state, readable_paths
+      )
+      if (left is None or left >= 5)
+      else ""
+  )
+  reason_msg = (
+      "insufficient time remaining for snapshot rollback"
+      if guard_state.has_snapshot
+      else "no verified pre-repair snapshot available"
+  )
+  degraded = _format_failed_restore_summary(
+      disk_facts,
+      {"issues": [reason_msg]},
+      audit,
+  )
+  session.final_message = degraded
+  return degraded
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Worker + Claim Reconciliation + Blind Verifier + Paired Rollback loop."""
   print(
@@ -2492,6 +2583,33 @@ async def solve(session: taskbridge.Session) -> str:
   skip, reason = _should_skip_verification(session, worker, guard_state)
   if skip:
     await session.log(f"[verify] skipped: {reason}")
+    if "do not create any other files" not in session.instruction.lower():
+      target_skip = _effective_target_paths(session, worker, guard_state)
+      left_skip = session.time_left()
+      if (
+          reason.startswith("insufficient time left")
+          and target_skip
+          and (left_skip is None or left_skip >= 5)
+      ):
+        audit_skip = (
+            await engineering_guard.audit_deliverables_direct(
+                session, guard_state
+            )
+            if _use_default_deliverables(guard_state, target_skip)
+            else await engineering_guard.audit_deliverables_direct(
+                session, guard_state, target_skip
+            )
+        )
+        if not audit_skip.get("ok", True):
+          return await _recover_or_disclose_failed_audit_on_low_time(
+              session,
+              worker,
+              guard_state,
+              guard_state.incumbent_bundle,
+              summary,
+              audit_skip,
+              "low-time-skip",
+          )
     if "do not create any other files" not in session.instruction.lower() and (
         guard_state.quantities or guard_state.decisions
     ):
@@ -2563,6 +2681,28 @@ async def solve(session: taskbridge.Session) -> str:
       await session.log(
           f"[verify] stopping before round {round_idx}: {int(left)}s left"
       )
+      target_late = _effective_target_paths(session, worker, guard_state)
+      if target_late and left >= 5:
+        audit_late = (
+            await engineering_guard.audit_deliverables_direct(
+                session, guard_state
+            )
+            if _use_default_deliverables(guard_state, target_late)
+            else await engineering_guard.audit_deliverables_direct(
+                session, guard_state, target_late
+            )
+        )
+        if not audit_late.get("ok", True):
+          summary = await _recover_or_disclose_failed_audit_on_low_time(
+              session,
+              worker,
+              guard_state,
+              guard_state.incumbent_bundle,
+              summary,
+              audit_late,
+              f"verify round {round_idx} low-time",
+          )
+          break
       if guard_state.quantities or guard_state.decisions:
         claims_late = await engineering_guard.reconcile_claims(
             session, guard_state, summary, max_issues=5
@@ -2679,6 +2819,17 @@ async def solve(session: taskbridge.Session) -> str:
       await session.log(
           f"[verify round {round_idx}] skipping repair: {int(left)}s left"
       )
+      if target_paths and not audit_ok:
+        summary = await _recover_or_disclose_failed_audit_on_low_time(
+            session,
+            worker,
+            guard_state,
+            pre_repair_bundle,
+            summary,
+            audit,
+            f"verify round {round_idx} low-time",
+        )
+        break
       if not claims_ok:
         summary = _qualify_unresolved_claims(summary, claims)
         session.final_message = summary
