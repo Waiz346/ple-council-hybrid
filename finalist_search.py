@@ -8,6 +8,7 @@ Uses only the Python standard library and zero task-specific identifiers.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import math
@@ -15,7 +16,7 @@ import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -47,10 +48,9 @@ _MEMO_ONLY_RE = re.compile(
 FINALIST_SYSTEM_ADDENDUM = """
 
 Constrained optimization finalist protocol (active for optimization objectives):
-- Record objective direction (min/max), comparison basis, binding constraints, and uncertain inputs in `finalist_checkpoint`.
-- Run candidate sweeps in small checkpointed batches so interrupted commands resume without losing feasible incumbents.
-- Before packaging deliverables, retain up to three finalists (best candidate, close neighbor, and a distinct feasible configuration) and re-evaluate all three from raw inputs using the exact rounded values that will appear in deliverables.
-- Reconcile baseline and candidate on identical units and assumptions. If the modeled gap between top finalists is smaller than the independent recalculation discrepancy, or the winner sits on an improving grid boundary, run at most one bounded local refinement batch; promote only a strictly feasible improvement (preferring the cheaper valid path on ties) while reserving time for deliverable writing and verification."""
+- Record objective direction (min/max), comparison basis, hard `constraints`, deliverable `rounding` rules, and variable `bounds` in `finalist_checkpoint`.
+- Either supply an `eval_script` path (defining `coarse_eval(inputs)` / `independent_eval(rounded_inputs)` or `evaluate(inputs)` returning `{"objective": ..., ...}`) plus `candidates` so `finalist_checkpoint` executes checkpointed batch sweeps, rounded-input finalist recalculation, and bounded 1-batch refinement automatically, or pass evaluated `finalists` with mandatory finite numeric `coarse_objective` and `recomputed_objective` values.
+- Before packaging deliverables, verify up to three distinct rounded finalists (best candidate, close neighbor, and distinct feasible configuration) from raw inputs at exact deliverable precision, promoting only a strictly feasible improvement (preferring lower capital cost on ties)."""
 
 FINALIST_TOOL_SPECS: list[dict[str, Any]] = [
     {
@@ -58,9 +58,9 @@ FINALIST_TOOL_SPECS: list[dict[str, Any]] = [
         "function": {
             "name": "finalist_checkpoint",
             "description": (
-                "Persist or inspect optimization batch progress, rounded-input"
-                " finalist recalculations, refinement trigger status, and stop"
-                " telemetry in container scratch storage."
+                "Execute or persist checkpointed optimization batch sweeps,"
+                " rounded-input finalist recalculations, bounded 1-batch"
+                " refinement, and candidate ranking in container scratch storage."
             ),
             "parameters": {
                 "type": "object",
@@ -76,6 +76,11 @@ FINALIST_TOOL_SPECS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "constraints": {"type": "object"},
+                    "rounding": {"type": "object"},
+                    "bounds": {"type": "object"},
+                    "tiebreak_cost_key": {"type": "string"},
+                    "tie_tol": {"type": "number"},
                     "uncertain_quantities": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -84,6 +89,17 @@ FINALIST_TOOL_SPECS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "integer"},
                     },
+                    "candidates": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                    },
+                    "eval_script": {"type": "string"},
+                    "coarse_fn": {"type": "string"},
+                    "independent_fn": {"type": "string"},
+                    "batch_size": {"type": "integer"},
+                    "eval_budget": {"type": "integer"},
+                    "refine_batch_size": {"type": "integer"},
+                    "reset_checkpoint": {"type": "boolean"},
                     "finalists": {
                         "type": "array",
                         "items": {
@@ -91,7 +107,9 @@ FINALIST_TOOL_SPECS: list[dict[str, Any]] = [
                             "properties": {
                                 "id": {"type": "string"},
                                 "config_family": {"type": "string"},
+                                "inputs": {"type": "object"},
                                 "rounded_inputs": {"type": "object"},
+                                "metrics": {"type": "object"},
                                 "coarse_objective": {"type": "number"},
                                 "recomputed_objective": {"type": "number"},
                                 "hard_feasible": {"type": "boolean"},
@@ -156,19 +174,29 @@ def round_design_inputs(
         if key not in out or isinstance(out[key], bool) or not isinstance(out[key], (int, float)):
             continue
         val = float(out[key])
-        dec_val = Decimal(str(val))
-        if isinstance(rule, int):
-            quant = Decimal(f"1e{-rule}")
-            if rule <= 0:
-                out[key] = int(dec_val.quantize(quant, rounding=ROUND_HALF_UP))
-            else:
-                out[key] = float(dec_val.quantize(quant, rounding=ROUND_HALF_UP))
-        elif isinstance(rule, float) and rule > 0:
-            step_dec = Decimal(str(rule))
-            snapped = (dec_val / step_dec).quantize(
-                Decimal(1), rounding=ROUND_HALF_UP
-            ) * step_dec
-            out[key] = float(snapped)
+        if not math.isfinite(val):
+            raise ValueError(f"Cannot round non-finite input {key!r}={val}")
+        prec = max(60, abs(int(rule)) + 40 if isinstance(rule, int) else 60)
+        try:
+            with localcontext() as ctx:
+                ctx.prec = prec
+                dec_val = Decimal(str(val))
+                if isinstance(rule, int):
+                    quant = Decimal(f"1e{-rule}")
+                    if rule <= 0:
+                        out[key] = int(dec_val.quantize(quant, rounding=ROUND_HALF_UP))
+                    else:
+                        out[key] = float(dec_val.quantize(quant, rounding=ROUND_HALF_UP))
+                elif isinstance(rule, float) and math.isfinite(rule) and rule > 0:
+                    step_dec = Decimal(str(rule))
+                    snapped = (dec_val / step_dec).quantize(
+                        Decimal(1), rounding=ROUND_HALF_UP
+                    ) * step_dec
+                    out[key] = float(snapped)
+        except (InvalidOperation, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"Cannot round {key!r}={val} with rule {rule!r}: {exc}"
+            ) from exc
     return out
 
 
@@ -217,6 +245,31 @@ def _primary_objective(record: dict[str, Any], direction: str, obj_field: str) -
     return obj if direction == "min" else -obj
 
 
+def _tiebreak_sort_val(record: dict[str, Any], key: str) -> float:
+    val = record.get(key)
+    if (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+    ):
+        return float(val)
+    return math.inf
+
+
+def _extract_tiebreak_cost(
+    metrics: dict[str, Any], fallback: dict[str, Any], key: str
+) -> float | None:
+    for src in (metrics, fallback):
+        val = src.get(key)
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        ):
+            return float(val)
+    return None
+
+
 def _pick_best_record(
     records: list[dict[str, Any]],
     direction: str,
@@ -236,7 +289,7 @@ def _pick_best_record(
     return min(
         within_tie,
         key=lambda r: (
-            float(r.get(tiebreak_cost_key, math.inf)),
+            _tiebreak_sort_val(r, tiebreak_cost_key),
             _primary_objective(r, direction, obj_field),
             str(r.get("id", "")),
         ),
@@ -257,21 +310,34 @@ def _rounded_signature(
     )
 
 
+def _json_safe(obj: Any) -> Any:
+    """Replaces non-finite floats with None so json.dumps(..., allow_nan=False) always succeeds."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def select_finalists(
     feasible_records: list[dict[str, Any]],
     direction: str,
     tiebreak_cost_key: str = "capital_cost",
     tie_tol: float = 1e-6,
     rounding: dict[str, int | float] | None = None,
+    max_finalists: int = 3,
 ) -> list[dict[str, Any]]:
-    """Selects up to 3 distinct-rounded finalists: best, close neighbor, and distinct family."""
+    """Selects up to `max_finalists` distinct-rounded finalists: best, close neighbor, and distinct family."""
     if not feasible_records:
         return []
+    cap_finalists = max(1, int(max_finalists))
     raw_sorted = sorted(
         feasible_records,
         key=lambda r: (
             _primary_objective(r, direction, "coarse_objective"),
-            float(r.get(tiebreak_cost_key, math.inf)),
+            _tiebreak_sort_val(r, tiebreak_cost_key),
             str(r.get("id", "")),
         ),
     )
@@ -293,18 +359,20 @@ def select_finalists(
     selected = [best]
     best_family = best.get("config_family", "")
 
-    for cand in remaining:
-        if cand.get("config_family", "") == best_family:
-            selected.append(cand)
-            break
+    if len(selected) < cap_finalists:
+        for cand in remaining:
+            if cand.get("config_family", "") == best_family:
+                selected.append(cand)
+                break
+
+    if len(selected) < cap_finalists:
+        for cand in remaining:
+            if cand.get("config_family", "") != best_family and cand not in selected:
+                selected.append(cand)
+                break
 
     for cand in remaining:
-        if cand.get("config_family", "") != best_family and cand not in selected:
-            selected.append(cand)
-            break
-
-    for cand in remaining:
-        if len(selected) >= 3:
+        if len(selected) >= cap_finalists:
             break
         if cand not in selected:
             selected.append(cand)
@@ -386,6 +454,9 @@ def run_checkpointed_finalist_search(
         [dict[str, Any], list[dict[str, Any]], str, float, int], list[dict[str, Any]]
     ]
     | None = None,
+    *,
+    on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
+    max_finalists: int = 3,
 ) -> dict[str, Any]:
     """Executes checkpointed batch sweep, rounded-input finalist verification, and bounded 1-batch refinement."""
     if problem.direction not in ("min", "max"):
@@ -410,21 +481,29 @@ def run_checkpointed_finalist_search(
 
     def save_checkpoint(extra: dict[str, Any] | None = None) -> None:
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {**state, **(extra or {})}
+        payload = _json_safe({**state, **(extra or {})})
         with tempfile.NamedTemporaryFile(
             "w",
             encoding="utf-8",
             dir=str(checkpoint_path.parent),
             delete=False,
         ) as tmp:
-            json.dump(payload, tmp, indent=2)
+            json.dump(payload, tmp, indent=2, allow_nan=False)
             tmp_name = tmp.name
         Path(tmp_name).replace(checkpoint_path)
+        if on_checkpoint is not None:
+            on_checkpoint(payload)
 
-    # Reserve budget for up to 3 finalist independent checks + optional refinement.
+    # Reserve budget for finalist independent checks + optional refinement.
     total_batches = (len(candidates) + batch_size - 1) // batch_size
     completed_set = set(state["completed_batches"])
-    reserve_for_finalists = min(3, max(1, eval_budget // 5))
+    seen_coarse_ids = {str(r.get("id", "")) for r in state["coarse_records"]}
+    cap_finalists = max(1, int(max_finalists))
+    reserve_for_finalists = (
+        min(3, max(1, eval_budget // 5))
+        if cap_finalists <= 3
+        else min(cap_finalists, max(1, eval_budget // 2))
+    )
     coarse_limit = max(1, eval_budget - reserve_for_finalists)
 
     for bidx in range(total_batches):
@@ -434,8 +513,13 @@ def run_checkpointed_finalist_search(
             break
         batch = candidates[bidx * batch_size : (bidx + 1) * batch_size]
         batch_records = []
+        batch_complete = True
         for cand in batch:
+            cid = str(cand["id"])
+            if cid in seen_coarse_ids:
+                continue
             if state["evaluated_count"] >= coarse_limit:
+                batch_complete = False
                 break
             metrics = coarse_eval_fn(cand["inputs"])
             state["evaluated_count"] += 1
@@ -444,25 +528,30 @@ def run_checkpointed_finalist_search(
             )
             batch_records.append(
                 {
-                    "id": str(cand["id"]),
+                    "id": cid,
                     "config_family": str(cand.get("config_family", "default")),
                     "inputs": copy.deepcopy(cand["inputs"]),
                     "coarse_objective": float(metrics["objective"]),
-                    "capital_cost": float(
-                        metrics.get(
-                            problem.tiebreak_cost_key,
-                            cand.get(problem.tiebreak_cost_key, 0.0),
-                        )
+                    "capital_cost": _extract_tiebreak_cost(
+                        metrics, cand, problem.tiebreak_cost_key
                     ),
                     "coarse_feasible": feasible,
                     "coarse_governing_id": gov_id,
-                    "coarse_governing_margin": gov_margin,
+                    "coarse_governing_margin": (
+                        gov_margin if math.isfinite(gov_margin) else None
+                    ),
                 }
             )
-        state["coarse_records"].extend(batch_records)
-        state["completed_batches"].append(bidx)
-        completed_set.add(bidx)
-        save_checkpoint()
+            seen_coarse_ids.add(cid)
+        if batch_records:
+            state["coarse_records"].extend(batch_records)
+        if batch_complete:
+            state["completed_batches"].append(bidx)
+            completed_set.add(bidx)
+        if batch_records or batch_complete:
+            save_checkpoint()
+        if not batch_complete:
+            break
 
     feasible_coarse = [
         r for r in state["coarse_records"] if r.get("coarse_feasible")
@@ -474,6 +563,7 @@ def run_checkpointed_finalist_search(
         problem.tiebreak_cost_key,
         problem.tie_tol,
         rounding=problem.rounding,
+        max_finalists=cap_finalists,
     )
 
     verified_finalists: list[dict[str, Any]] = list(state["verified_finalists"])
@@ -492,19 +582,25 @@ def run_checkpointed_finalist_search(
         hard_ok, gov_id, gov_margin = check_feasibility(
             ind_metrics, problem.constraints
         )
+        public_metrics = {
+            str(mk): float(mv)
+            for mk, mv in ind_metrics.items()
+            if not str(mk).startswith("_") and _is_finite_number(mv)
+        }
         verified_finalists.append(
             {
                 **fin,
                 "rounded_inputs": rounded_in,
+                "metrics": public_metrics,
                 "recomputed_objective": float(ind_metrics["objective"]),
-                "capital_cost": float(
-                    ind_metrics.get(
-                        problem.tiebreak_cost_key, fin.get("capital_cost", 0.0)
-                    )
+                "capital_cost": _extract_tiebreak_cost(
+                    ind_metrics, fin, problem.tiebreak_cost_key
                 ),
                 "hard_feasible": hard_ok,
                 "governing_id": gov_id,
-                "governing_margin": gov_margin,
+                "governing_margin": (
+                    gov_margin if math.isfinite(gov_margin) else None
+                ),
                 "stage": "finalist_recheck",
             }
         )
@@ -529,18 +625,24 @@ def run_checkpointed_finalist_search(
             hard_ok, gov_id, gov_margin = check_feasibility(
                 ind_metrics, problem.constraints
             )
+            public_metrics = {
+                str(mk): float(mv)
+                for mk, mv in ind_metrics.items()
+                if not str(mk).startswith("_") and _is_finite_number(mv)
+            }
             entry = {
                 **cand,
                 "rounded_inputs": rounded_in,
+                "metrics": public_metrics,
                 "recomputed_objective": float(ind_metrics["objective"]),
-                "capital_cost": float(
-                    ind_metrics.get(
-                        problem.tiebreak_cost_key, cand.get("capital_cost", 0.0)
-                    )
+                "capital_cost": _extract_tiebreak_cost(
+                    ind_metrics, cand, problem.tiebreak_cost_key
                 ),
                 "hard_feasible": hard_ok,
                 "governing_id": gov_id,
-                "governing_margin": gov_margin,
+                "governing_margin": (
+                    gov_margin if math.isfinite(gov_margin) else None
+                ),
                 "stage": "finalist_fallback",
             }
             verified_finalists.append(entry)
@@ -663,22 +765,27 @@ def run_checkpointed_finalist_search(
                 hard_ok, gov_id, gov_margin = check_feasibility(
                     ind_metrics, problem.constraints
                 )
+                public_metrics = {
+                    str(mk): float(mv)
+                    for mk, mv in ind_metrics.items()
+                    if not str(mk).startswith("_") and _is_finite_number(mv)
+                }
                 entry = {
                     "id": str(rc["id"]),
                     "config_family": str(rc.get("config_family", "default")),
                     "inputs": copy.deepcopy(rc["inputs"]),
                     "rounded_inputs": rounded_in,
+                    "metrics": public_metrics,
                     "coarse_objective": float(ind_metrics["objective"]),
                     "recomputed_objective": float(ind_metrics["objective"]),
-                    "capital_cost": float(
-                        ind_metrics.get(
-                            problem.tiebreak_cost_key,
-                            rc.get(problem.tiebreak_cost_key, 0.0),
-                        )
+                    "capital_cost": _extract_tiebreak_cost(
+                        ind_metrics, rc, problem.tiebreak_cost_key
                     ),
                     "hard_feasible": hard_ok,
                     "governing_id": gov_id,
-                    "governing_margin": gov_margin,
+                    "governing_margin": (
+                        gov_margin if math.isfinite(gov_margin) else None
+                    ),
                     "stage": "bounded_refinement",
                 }
                 verified_finalists.append(entry)
@@ -722,77 +829,629 @@ def run_checkpointed_finalist_search(
     }
 
 
-def _finalist_scratch_op(root, payload_dict):
+def _is_finite_number(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+    )
+
+
+def _parse_constraints_arg(raw: Any) -> dict[str, tuple[str, float]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[str, float]] = {}
+    for cid, spec in raw.items():
+        if isinstance(spec, (list, tuple)) and len(spec) == 2 and _is_finite_number(spec[1]):
+            out[str(cid)] = (str(spec[0]).strip(), float(spec[1]))
+        elif isinstance(spec, dict) and "op" in spec and _is_finite_number(spec.get("limit")):
+            out[str(cid)] = (str(spec["op"]).strip(), float(spec["limit"]))
+        elif isinstance(spec, str):
+            m = re.match(
+                r"^\s*(<=|>=|==|<|>)\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$",
+                spec,
+            )
+            if m:
+                out[str(cid)] = (m.group(1), float(m.group(2)))
+    return out
+
+
+def _parse_rounding_arg(raw: Any) -> dict[str, int | float]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int | float] = {}
+    for key, val in raw.items():
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            out[str(key)] = int(val)
+        elif isinstance(val, float) and math.isfinite(val):
+            out[str(key)] = float(val)
+    return out
+
+
+def _parse_bounds_arg(raw: Any) -> dict[str, tuple[float, float]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[float, float]] = {}
+    for key, val in raw.items():
+        if (
+            isinstance(val, (list, tuple))
+            and len(val) == 2
+            and _is_finite_number(val[0])
+            and _is_finite_number(val[1])
+        ):
+            out[str(key)] = (float(val[0]), float(val[1]))
+    return out
+
+
+def _finalist_io_op(root, payload):
+    import hashlib
     import json
+    import math
     import tempfile
     from pathlib import Path
 
-    fpath = root / "finalist_state.json"
-    current = {}
-    if fpath.is_file():
-        try:
-            current = json.loads(fpath.read_text(encoding="utf-8"))
-        except ValueError:
-            current = {}
-    if payload_dict.get("action") == "status":
-        return {"ok": True, "state": current}
-    merged = {**current, **{k: v for k, v in payload_dict.items() if k != "action"}}
-    finalists = merged.get("finalists") or []
-    feasible = [f for f in finalists if f.get("hard_feasible") is True]
-    direction = merged.get("direction", "min")
-    if len(finalists) >= 2 and all(
-        isinstance(f.get("coarse_objective"), (int, float)) for f in finalists[:2]
-    ):
-        adv = abs(float(finalists[0]["coarse_objective"]) - float(finalists[1]["coarse_objective"]))
-    else:
-        adv = None
-    discs = [
-        abs(float(f["coarse_objective"]) - float(f["recomputed_objective"]))
-        for f in finalists
-        if isinstance(f.get("coarse_objective"), (int, float))
-        and isinstance(f.get("recomputed_objective"), (int, float))
-    ]
-    max_disc = max(discs) if discs else 0.0
-    refine_recommended = bool(
-        not merged.get("refinement_ran")
-        and (
-            merged.get("boundary_improving") is True
-            or (adv is not None and adv < max_disc)
-        )
-    )
-    if feasible:
-        feasible.sort(
-            key=lambda f: (
-                float(f.get("recomputed_objective", f.get("coarse_objective", 0.0)))
-                * (1.0 if direction == "min" else -1.0),
-                float(f.get("capital_cost", float("inf"))),
-            )
-        )
-        recommended_id = feasible[0].get("id", "")
-    else:
-        recommended_id = ""
-    telemetry = {
-        "finalists_count": len(finalists),
-        "feasible_finalists": len(feasible),
-        "completed_batches_count": len(merged.get("completed_batches") or []),
-        "modeled_advantage": adv,
-        "recalc_discrepancy": max_disc,
-        "refinement_recommended": refine_recommended,
-        "recommended_winner_id": recommended_id,
-        "stop_reason": merged.get("stop_reason", ""),
-    }
-    merged["telemetry"] = telemetry
+    def clean(obj):
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else None
+        if isinstance(obj, dict):
+            return {str(k): clean(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [clean(v) for v in obj]
+        return obj
+
+    def hash_script(raw_script, workdir):
+        if not raw_script:
+            return ""
+        cwd = Path.cwd()
+        if workdir == "/app" and raw_script.startswith("/app/"):
+            spath = cwd / raw_script[5:]
+        else:
+            p = Path(raw_script)
+            spath = p if p.is_absolute() else (cwd / p)
+        if not spath.is_file():
+            return "missing"
+        with spath.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+
+    state_path = root / "finalist_state.json"
+    ckpt_path = root / "finalist_search_ckpt.json"
+    op = payload.get("op", "read")
+    if op == "read":
+        state_doc = {}
+        ckpt_doc = None
+        if state_path.is_file():
+            try:
+                state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            except ValueError:
+                state_doc = {}
+        if ckpt_path.is_file():
+            try:
+                ckpt_doc = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            except ValueError:
+                ckpt_doc = None
+        script_target = str(
+            payload.get("script_path")
+            or (state_doc.get("eval_script") if isinstance(state_doc, dict) else "")
+            or ""
+        ).strip()
+        script_sha = hash_script(script_target, str(payload.get("workdir") or ""))
+        return {
+            "ok": True,
+            "state": state_doc,
+            "ckpt": ckpt_doc,
+            "script_sha256": script_sha,
+        }
+
     with tempfile.TemporaryDirectory(dir=root) as staging:
-        pending = Path(staging) / "finalist_state.json"
-        pending.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-        pending.replace(fpath)
-    return {"ok": True, "telemetry": telemetry}
+        if "ckpt" in payload and payload["ckpt"] is not None:
+            p_ckpt = Path(staging) / "finalist_search_ckpt.json"
+            p_ckpt.write_text(
+                json.dumps(clean(payload["ckpt"]), ensure_ascii=False, indent=2, allow_nan=False),
+                encoding="utf-8",
+            )
+            p_ckpt.replace(ckpt_path)
+        elif payload.get("clear_ckpt") and ckpt_path.exists():
+            ckpt_path.unlink(missing_ok=True)
+        if "state" in payload and payload["state"] is not None:
+            p_state = Path(staging) / "finalist_state.json"
+            p_state.write_text(
+                json.dumps(clean(payload["state"]), ensure_ascii=False, indent=2, allow_nan=False),
+                encoding="utf-8",
+            )
+            p_state.replace(state_path)
+    return {"ok": True}
+
+
+def _finalist_eval_op(_root, payload):
+    import importlib.util
+    import math
+    from pathlib import Path
+
+    raw_script = str(payload["script_path"])
+    workdir = str(payload.get("workdir") or "")
+    cwd = Path.cwd()
+    if workdir == "/app" and raw_script.startswith("/app/"):
+        spath = cwd / raw_script[5:]
+    else:
+        p = Path(raw_script)
+        spath = p if p.is_absolute() else (cwd / p)
+    if not spath.is_file():
+        raise ValueError(f"eval_script not found: {raw_script}")
+    spec = importlib.util.spec_from_file_location("_ple_finalist_eval", str(spath))
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Cannot load eval_script: {raw_script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn_name = str(payload.get("fn_name") or "")
+    fn = getattr(mod, fn_name, None) or getattr(mod, "evaluate", None)
+    if not callable(fn):
+        raise TypeError(f"No callable {fn_name!r} or 'evaluate' in {raw_script}")
+    raw_out = fn(payload.get("inputs") or {})
+    if not isinstance(raw_out, dict):
+        raise TypeError("Evaluation function must return a dict")
+    if "objective" not in raw_out:
+        raise ValueError("Evaluation function must return a dict containing 'objective'")
+    metrics = {}
+    for k, v in raw_out.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            metrics[str(k)] = float(v)
+    if "objective" not in metrics:
+        raise ValueError("Evaluation function returned non-finite 'objective'")
+    return {"ok": True, "metrics": metrics}
 
 
 async def handle_finalist_tool(
     session: Any, state: engineering_guard.GuardState, args: dict[str, Any]
 ) -> str:
-    result = await engineering_guard._execute(
-        session, state, _finalist_scratch_op, ledger=args
+    """Executes `finalist_checkpoint` via `run_checkpointed_finalist_search`."""
+    io_read = await engineering_guard._execute(
+        session,
+        state,
+        _finalist_io_op,
+        ledger={
+            "op": "read",
+            "script_path": str(args.get("eval_script") or ""),
+            "workdir": state.workdir,
+        },
     )
-    return json.dumps(result, ensure_ascii=False)
+    current = io_read.get("state") if isinstance(io_read.get("state"), dict) else {}
+    prior_ckpt = io_read.get("ckpt") if isinstance(io_read.get("ckpt"), dict) else None
+    script_sha256 = str(io_read.get("script_sha256") or "")
+    if args.get("action") == "status":
+        return json.dumps(
+            _json_safe({"ok": True, "state": current}),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+
+    merged = {
+        **current,
+        **{k: v for k, v in args.items() if k not in ("action", "reset_checkpoint")},
+    }
+    direction = str(merged.get("direction") or "min").lower()
+    if direction not in ("min", "max"):
+        return json.dumps(
+            {"ok": False, "error": f"Invalid direction: {direction!r}"},
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+
+    comparison_basis = str(merged.get("comparison_basis") or "objective")
+    tiebreak_cost_key = str(merged.get("tiebreak_cost_key") or "capital_cost")
+    tie_tol = float(merged["tie_tol"]) if _is_finite_number(merged.get("tie_tol")) else 1e-6
+    uncertain = [str(x) for x in (merged.get("uncertain_quantities") or [])]
+    explicit_constraints = _parse_constraints_arg(merged.get("constraints"))
+    rounding = _parse_rounding_arg(merged.get("rounding"))
+    bounds = _parse_bounds_arg(merged.get("bounds"))
+    if "finalists" in args and "eval_script" not in args:
+        eval_script = ""
+    else:
+        eval_script = str(
+            args.get("eval_script")
+            if "eval_script" in args
+            else (merged.get("eval_script") or "")
+        ).strip()
+    rejected_candidates: list[dict[str, str]] = []
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        local_ckpt = Path(tmpdir) / "finalist_ckpt.json"
+
+        if eval_script:
+            raw_cands = args.get("candidates")
+            if not isinstance(raw_cands, list) or not raw_cands:
+                raw_cands = merged.get("candidates") or []
+            search_cands: list[dict[str, Any]] = []
+            for idx, item in enumerate(raw_cands):
+                if not isinstance(item, dict):
+                    rejected_candidates.append({"id": f"#{idx}", "reason": "not_an_object"})
+                    continue
+                cid = str(item.get("id") or "").strip()
+                if not cid:
+                    rejected_candidates.append({"id": f"#{idx}", "reason": "missing_id"})
+                    continue
+                search_cands.append(
+                    {
+                        "id": cid,
+                        "config_family": str(item.get("config_family") or "default"),
+                        "inputs": copy.deepcopy(
+                            item.get("inputs") if isinstance(item.get("inputs"), dict) else {}
+                        ),
+                    }
+                )
+
+            problem = OptimizationProblem(
+                direction=direction,
+                comparison_basis=comparison_basis,
+                constraints=explicit_constraints,
+                rounding=rounding,
+                bounds=bounds,
+                tiebreak_cost_key=tiebreak_cost_key,
+                tie_tol=tie_tol,
+                uncertain_quantities=uncertain,
+            )
+            raw_bs = merged.get("batch_size")
+            batch_size = (
+                max(1, int(raw_bs))
+                if isinstance(raw_bs, (int, float)) and not isinstance(raw_bs, bool)
+                else 8
+            )
+            raw_eb = merged.get("eval_budget")
+            eval_budget = (
+                max(1, int(raw_eb))
+                if isinstance(raw_eb, (int, float)) and not isinstance(raw_eb, bool)
+                else 64
+            )
+            raw_rbs = merged.get("refine_batch_size")
+            refine_batch_size = (
+                max(0, int(raw_rbs))
+                if isinstance(raw_rbs, (int, float)) and not isinstance(raw_rbs, bool)
+                else 6
+            )
+            coarse_fn_name = str(merged.get("coarse_fn") or "coarse_eval")
+            indep_fn_name = str(merged.get("independent_fn") or "independent_eval")
+
+            sig_key = json.dumps(
+                {
+                    "eval_script": eval_script,
+                    "script_sha256": script_sha256,
+                    "coarse_fn": coarse_fn_name,
+                    "independent_fn": indep_fn_name,
+                    "direction": direction,
+                    "batch_size": batch_size,
+                    "candidates": search_cands,
+                    "constraints": explicit_constraints,
+                    "rounding": rounding,
+                    "bounds": bounds,
+                },
+                sort_keys=True,
+                default=str,
+            )
+            if (
+                not args.get("reset_checkpoint")
+                and prior_ckpt is not None
+                and prior_ckpt.get("signature") == sig_key
+                and isinstance(prior_ckpt.get("payload"), dict)
+            ):
+                local_ckpt.write_text(
+                    json.dumps(_json_safe(prior_ckpt["payload"]), allow_nan=False),
+                    encoding="utf-8",
+                )
+
+            loop = asyncio.get_running_loop()
+
+            async def _eval_in_container(
+                fn_name: str, inp: dict[str, Any]
+            ) -> dict[str, float]:
+                res = await engineering_guard._execute(
+                    session,
+                    state,
+                    _finalist_eval_op,
+                    ledger={
+                        "script_path": eval_script,
+                        "fn_name": fn_name,
+                        "inputs": inp,
+                        "workdir": state.workdir,
+                    },
+                )
+                if not res.get("ok"):
+                    reason = str(res.get("reason") or "Container evaluation failed")
+                    if "timed out" in reason.lower() or "timeouterror" in reason.lower():
+                        raise TimeoutError(reason)
+                    raise RuntimeError(reason)
+                return dict(res["metrics"])
+
+            async def _persist_ckpt(ckpt_payload: dict[str, Any]) -> None:
+                await engineering_guard._execute(
+                    session,
+                    state,
+                    _finalist_io_op,
+                    ledger={
+                        "op": "write_ckpt",
+                        "ckpt": {"signature": sig_key, "payload": ckpt_payload},
+                    },
+                )
+
+            def _sync_coarse(inp: dict[str, Any]) -> dict[str, float]:
+                return asyncio.run_coroutine_threadsafe(
+                    _eval_in_container(coarse_fn_name, inp), loop
+                ).result()
+
+            def _sync_indep(inp: dict[str, Any]) -> dict[str, float]:
+                return asyncio.run_coroutine_threadsafe(
+                    _eval_in_container(indep_fn_name, inp), loop
+                ).result()
+
+            def _sync_on_ckpt(ckpt_payload: dict[str, Any]) -> None:
+                asyncio.run_coroutine_threadsafe(
+                    _persist_ckpt(ckpt_payload), loop
+                ).result()
+
+            try:
+                search_res = await asyncio.to_thread(
+                    run_checkpointed_finalist_search,
+                    problem,
+                    search_cands,
+                    _sync_coarse,
+                    _sync_indep,
+                    local_ckpt,
+                    batch_size,
+                    eval_budget,
+                    refine_batch_size,
+                    on_checkpoint=_sync_on_ckpt,
+                )
+            except TimeoutError as exc:
+                saved_ckpt = (
+                    json.loads(local_ckpt.read_text(encoding="utf-8"))
+                    if local_ckpt.is_file()
+                    else {}
+                )
+                merged["completed_batches"] = list(
+                    saved_ckpt.get("completed_batches") or []
+                )
+                merged["stop_reason"] = "interrupted_timeout"
+                await engineering_guard._execute(
+                    session,
+                    state,
+                    _finalist_io_op,
+                    ledger={"op": "write_state", "state": merged},
+                )
+                return json.dumps(
+                    _json_safe(
+                        {
+                            "ok": False,
+                            "interrupted": True,
+                            "error": str(exc),
+                            "completed_batches": merged["completed_batches"],
+                        }
+                    ),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            latest_ckpt_obj: dict[str, Any] | None = {
+                "signature": sig_key,
+                "payload": (
+                    json.loads(local_ckpt.read_text(encoding="utf-8"))
+                    if local_ckpt.is_file()
+                    else {}
+                ),
+            }
+            had_candidates_supplied = bool(raw_cands)
+        else:
+            raw_records = (
+                args["finalists"]
+                if "finalists" in args and isinstance(args["finalists"], list)
+                else (
+                    args["candidates"]
+                    if "candidates" in args and isinstance(args["candidates"], list)
+                    else (merged.get("finalists") or [])
+                )
+            )
+            any_recomputed = any(
+                isinstance(r, dict) and _is_finite_number(r.get("recomputed_objective"))
+                for r in raw_records
+            )
+            valid_records: list[dict[str, Any]] = []
+            for idx, rec in enumerate(raw_records):
+                if not isinstance(rec, dict):
+                    rejected_candidates.append({"id": f"#{idx}", "reason": "not_an_object"})
+                    continue
+                cid = str(rec.get("id") or "").strip()
+                if not cid:
+                    rejected_candidates.append({"id": f"#{idx}", "reason": "missing_id"})
+                    continue
+                has_recomp = _is_finite_number(rec.get("recomputed_objective"))
+                has_coarse = _is_finite_number(rec.get("coarse_objective"))
+                if not has_recomp and not has_coarse:
+                    rejected_candidates.append(
+                        {"id": cid, "reason": "missing_evaluated_objective"}
+                    )
+                    continue
+                if any_recomputed and not has_recomp:
+                    rejected_candidates.append(
+                        {"id": cid, "reason": "missing_recomputed_objective"}
+                    )
+                    continue
+                valid_records.append(rec)
+
+            problem = OptimizationProblem(
+                direction=direction,
+                comparison_basis=comparison_basis,
+                constraints={"_hard_feasible_flag": (">=", 1.0)},
+                rounding=rounding,
+                bounds=bounds,
+                tiebreak_cost_key=tiebreak_cost_key,
+                tie_tol=tie_tol,
+                uncertain_quantities=uncertain,
+            )
+
+            search_cands = []
+            coarse_lookup: dict[str, dict[str, float]] = {}
+            indep_lookup: dict[str, dict[str, float]] = {}
+            for rec in valid_records:
+                cid = str(rec["id"]).strip()
+                raw_inp = (
+                    rec["rounded_inputs"]
+                    if isinstance(rec.get("rounded_inputs"), dict)
+                    else (rec["inputs"] if isinstance(rec.get("inputs"), dict) else None)
+                )
+                clean_user_inp = copy.deepcopy(raw_inp) if raw_inp is not None else {}
+                inp = {**clean_user_inp, "_ple_cid": cid}
+                c_obj = (
+                    float(rec["coarse_objective"])
+                    if _is_finite_number(rec.get("coarse_objective"))
+                    else float(rec["recomputed_objective"])
+                )
+                r_obj = (
+                    float(rec["recomputed_objective"])
+                    if _is_finite_number(rec.get("recomputed_objective"))
+                    else c_obj
+                )
+                cap = (
+                    float(rec[tiebreak_cost_key])
+                    if _is_finite_number(rec.get(tiebreak_cost_key))
+                    else None
+                )
+                rec_metrics_src = (
+                    rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
+                )
+                extra_metrics = {
+                    str(mk): float(mv)
+                    for mk, mv in rec_metrics_src.items()
+                    if _is_finite_number(mv)
+                }
+                for ck in explicit_constraints:
+                    if ck not in extra_metrics and _is_finite_number(rec.get(ck)):
+                        extra_metrics[ck] = float(rec[ck])
+                applicable_constraints = {
+                    ck: cv
+                    for ck, cv in explicit_constraints.items()
+                    if ck in extra_metrics
+                }
+                metric_ok = (
+                    check_feasibility(extra_metrics, applicable_constraints)[0]
+                    if applicable_constraints
+                    else True
+                )
+                if applicable_constraints and len(applicable_constraints) == len(
+                    explicit_constraints
+                ):
+                    is_feas = metric_ok and (rec.get("hard_feasible") is not False)
+                else:
+                    is_feas = metric_ok and (rec.get("hard_feasible") is True)
+                feas_flag = 1.0 if is_feas else 0.0
+                if cap is not None:
+                    extra_metrics[tiebreak_cost_key] = cap
+                c_metrics = {
+                    **extra_metrics,
+                    "objective": c_obj,
+                    "_hard_feasible_flag": feas_flag,
+                }
+                r_metrics = {
+                    **extra_metrics,
+                    "objective": r_obj,
+                    "_hard_feasible_flag": feas_flag,
+                }
+                key_raw = json.dumps(inp, sort_keys=True, default=str)
+                key_rnd = json.dumps(
+                    round_design_inputs(inp, rounding), sort_keys=True, default=str
+                )
+                coarse_lookup[key_raw] = c_metrics
+                indep_lookup[key_rnd] = r_metrics
+                indep_lookup.setdefault(key_raw, r_metrics)
+                search_cands.append(
+                    {
+                        "id": cid,
+                        "config_family": str(rec.get("config_family") or "default"),
+                        "inputs": inp,
+                    }
+                )
+
+            def _mem_coarse(inp: dict[str, Any]) -> dict[str, float]:
+                k = json.dumps(inp, sort_keys=True, default=str)
+                return coarse_lookup[k]
+
+            def _mem_indep(inp: dict[str, Any]) -> dict[str, float]:
+                k = json.dumps(inp, sort_keys=True, default=str)
+                return indep_lookup[k]
+
+            n_cands = len(search_cands)
+            search_res = run_checkpointed_finalist_search(
+                problem,
+                search_cands,
+                _mem_coarse,
+                _mem_indep,
+                local_ckpt,
+                batch_size=max(1, n_cands),
+                eval_budget=max(8, 4 * n_cands + 8),
+                refine_batch_size=0,
+                max_finalists=max(3, n_cands),
+            )
+            for item in search_res.get("finalists") or []:
+                if isinstance(item.get("inputs"), dict):
+                    item["inputs"].pop("_ple_cid", None)
+                if isinstance(item.get("rounded_inputs"), dict):
+                    item["rounded_inputs"].pop("_ple_cid", None)
+            raw_count = len(raw_records)
+            latest_ckpt_obj = None
+            had_candidates_supplied = bool(raw_records)
+
+    winner = search_res.get("winner")
+    s_tel = search_res.get("telemetry") or {}
+    verified_list = search_res.get("finalists") or []
+    explicit_batches = args.get("completed_batches")
+    completed_batches_count = (
+        len(explicit_batches)
+        if isinstance(explicit_batches, list)
+        else int(s_tel.get("completed_batches") or len(merged.get("completed_batches") or []))
+    )
+    adv = s_tel.get("modeled_advantage")
+    max_disc = float(s_tel.get("recalc_discrepancy") or 0.0)
+    b_imp = bool(merged.get("boundary_improving") is True or s_tel.get("boundary_improving"))
+    ref_ran = bool(merged.get("refinement_ran") is True or s_tel.get("refinement_ran"))
+    refine_recommended = bool(
+        not ref_ran and (b_imp or (adv is not None and adv < max_disc))
+    )
+    total_input_count = len(search_cands) + len(rejected_candidates) if eval_script else raw_count
+    telemetry = {
+        **s_tel,
+        "finalists_count": total_input_count,
+        "valid_finalists_count": len(search_cands),
+        "rejected_candidates": rejected_candidates,
+        "feasible_finalists": sum(1 for f in verified_list if f.get("hard_feasible")),
+        "completed_batches_count": completed_batches_count,
+        "modeled_advantage": adv,
+        "recalc_discrepancy": max_disc,
+        "boundary_improving": b_imp,
+        "refinement_ran": ref_ran,
+        "refinement_recommended": refine_recommended,
+        "recommended_winner_id": str(winner["id"]) if isinstance(winner, dict) else "",
+        "stop_reason": str(args.get("stop_reason") or s_tel.get("stop_reason") or ""),
+    }
+    merged["finalists"] = verified_list
+    merged["telemetry"] = telemetry
+    await engineering_guard._execute(
+        session,
+        state,
+        _finalist_io_op,
+        ledger={
+            "op": "write_state",
+            "state": merged,
+            "ckpt": latest_ckpt_obj,
+            "clear_ckpt": bool(args.get("reset_checkpoint") and not eval_script),
+        },
+    )
+    overall_ok = bool(winner is not None) if had_candidates_supplied else True
+    return json.dumps(
+        _json_safe(
+            {
+                "ok": overall_ok,
+                "winner": winner,
+                "finalists": verified_list,
+                "telemetry": telemetry,
+            }
+        ),
+        ensure_ascii=False,
+        allow_nan=False,
+    )

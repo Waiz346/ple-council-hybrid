@@ -108,9 +108,33 @@ PROMPT_RE = re.compile(
     r"|input token count \((\d+)\)|request contains (\d+) tokens",
     re.IGNORECASE,
 )
-VERDICT_RE = re.compile(
-    r"^\s*(?:[#>*_\-]+\s*)*VERDICT\s*[*_]*\s*:\s*[*_]*\s*(PASS|FAIL)\b",
-    re.IGNORECASE | re.MULTILINE,
+_FENCED_BLOCK_RE = re.compile(
+    r"```.*?(?:```|$)|~~~.*?(?:~~~|$)", re.DOTALL
+)
+VERDICT_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)*(?:[*_`]+\s*)*VERDICT\s*[*_`]*\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_VERDICT_TOKEN_RE = re.compile(
+    r"^(?:[*_`]+\s*)*(PASS|FAIL)\b(.*)$",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_TAIL_RE = re.compile(
+    r"\b(?:or|nor|vs\.?|versus|and/or|maybe|perhaps|unsure|unclear|indeterminate|unknown)\b"
+    r"|(?:pass|fail)\s*/\s*(?:pass|fail)"
+    r"|(?:^|\s)/(?:\s|$)"
+    r"|\||\?",
+    re.IGNORECASE,
+)
+_FAIL_WORD_RE = re.compile(r"\b(?:fail|failed|failure|failures)\b", re.IGNORECASE)
+_NEGATED_FAIL_PREFIX_RE = re.compile(
+    r"\b(?:0|zero|no|none|without|not)\s+(?:\w+\s+){0,2}$",
+    re.IGNORECASE,
+)
+_PASS_WORD_RE = re.compile(r"\b(?:pass|passed)\b", re.IGNORECASE)
+_NEGATED_PASS_PREFIX_RE = re.compile(
+    r"(?:not|no|never|failed\s+to|fails\s+to|unable\s+to|cannot|can't|didn't|did\s+not|does\s+not|doesn't)\s+(?:\w+\s+){0,1}$",
+    re.IGNORECASE,
 )
 MIN_OUTPUT = 1024  # the fewest output tokens to ask for
 # characters an unread tool result keeps, however full the context
@@ -416,8 +440,9 @@ def visible(text: str) -> str:
 def parse_verifier_verdict_status(text: str) -> str:
   """Parses a Blind Verifier reply into 'pass', 'fail', or 'indeterminate'.
 
-  An empty, truncated, or ambiguous reply without an explicit `VERDICT: PASS`
-  or bare `PASS` returns `'indeterminate'` and never certifies success.
+  Strips fenced code blocks and Markdown blockquotes (`>`), rejects ambiguous
+  tails (`VERDICT: PASS or FAIL`, `VERDICT: PASS?`) and conflicting multi-line
+  verdicts, and requires a single unambiguous verdict outside quotations.
 
   Args:
     text: Visible reply string produced by the Blind Verifier.
@@ -428,10 +453,44 @@ def parse_verifier_verdict_status(text: str) -> str:
   cleaned = visible(text or "").strip()
   if not cleaned:
     return "indeterminate"
-  matches = VERDICT_RE.findall(cleaned)
-  if matches:
-    return "pass" if matches[-1].upper() == "PASS" else "fail"
-  bare = cleaned.strip("*_#>- \t").upper()
+  unquoted = _FENCED_BLOCK_RE.sub("", cleaned)
+  lines = [
+      ln for ln in unquoted.splitlines() if not ln.lstrip().startswith(">")
+  ]
+  if not lines:
+    return "indeterminate"
+
+  found_verdicts: list[str] = []
+  for ln in lines:
+    match = VERDICT_LINE_RE.match(ln)
+    if not match:
+      continue
+    rhs = match.group(1).strip()
+    token_match = _VERDICT_TOKEN_RE.match(rhs)
+    if not token_match:
+      return "indeterminate"
+    token = token_match.group(1).upper()
+    tail = token_match.group(2).strip().lstrip("*_` \t").rstrip("*_` \t")
+    if tail:
+      if _AMBIGUOUS_TAIL_RE.search(tail):
+        return "indeterminate"
+      if token == "PASS":
+        for fm in _FAIL_WORD_RE.finditer(tail):
+          if not _NEGATED_FAIL_PREFIX_RE.search(tail[: fm.start()]):
+            return "indeterminate"
+      else:
+        for pm in _PASS_WORD_RE.finditer(tail):
+          if not _NEGATED_PASS_PREFIX_RE.search(tail[: pm.start()]):
+            return "indeterminate"
+    found_verdicts.append(token)
+
+  if found_verdicts:
+    unique = set(found_verdicts)
+    if len(unique) != 1:
+      return "indeterminate"
+    return "pass" if next(iter(unique)) == "PASS" else "fail"
+
+  bare = "\n".join(lines).strip().strip("*_`#- \t").upper()
   if bare == "PASS":
     return "pass"
   if bare == "FAIL":
@@ -1751,6 +1810,7 @@ class Agent:
         TypeError,
         ValueError,
         RuntimeError,
+        ArithmeticError,
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
 
@@ -1948,6 +2008,7 @@ def _should_skip_verification(
   if (
       worker.tool_turns < VERIFY_MIN_TURNS
       and not guard_state.deliverables
+      and not guard_state.snapshot_paths
       and len(worker.written_files) < 3
   ):
     return True, f"below VERIFY_MIN_TURNS ({worker.tool_turns}<{VERIFY_MIN_TURNS})"
@@ -2104,12 +2165,102 @@ def _effective_target_paths(
     worker: Agent,
     guard_state: engineering_guard.GuardState,
 ) -> list[str]:
-  """Returns deliverables to audit/snapshot, falling back to written_files when exec exists."""
+  """Returns deliverables to audit/snapshot, including tracked snapshots and written_files."""
+  tracked: list[str] = []
   if guard_state.deliverables:
-    return list(guard_state.deliverables)
-  if hasattr(session, "exec") and worker.written_files:
-    return sorted(worker.written_files)
-  return []
+    tracked.extend(guard_state.deliverables)
+  elif hasattr(session, "exec") and worker.written_files:
+    tracked.extend(sorted(worker.written_files))
+  if hasattr(session, "exec") or guard_state.deliverables:
+    tracked.extend(guard_state.snapshot_paths)
+    tracked.extend(guard_state.repair_candidate_paths)
+  return list(dict.fromkeys(tracked))
+
+
+def _use_default_deliverables(
+    guard_state: engineering_guard.GuardState, target_paths: list[str]
+) -> bool:
+  """Returns True when `target_paths` matches `guard_state.deliverables` verbatim."""
+  return bool(guard_state.deliverables) and list(
+      dict.fromkeys(guard_state.deliverables)
+  ) == list(target_paths)
+
+
+def _claims_non_regressing(
+    claims_ok: bool,
+    claims_unresolved: int,
+    prior_bundle: dict[str, Any] | None,
+) -> bool:
+  """Returns True unless `claims_ok` or `claims_unresolved` regressed vs `prior_bundle`."""
+  if prior_bundle is None or not prior_bundle.get("summary_verified"):
+    return True
+  prior_ok = bool(prior_bundle.get("claims_ok"))
+  prior_unres = int(prior_bundle.get("claims_unresolved", 0))
+  if prior_ok and not claims_ok:
+    return False
+  return not (prior_ok and claims_ok and claims_unresolved > prior_unres)
+
+
+async def _prepare_pre_repair_bundle(
+    session: taskbridge.Session,
+    guard_state: engineering_guard.GuardState,
+    target_paths: list[str],
+    audit: dict[str, Any],
+    claims_ok: bool,
+    summary: str,
+    *,
+    claims_unresolved: int = 0,
+    log_snapshot: bool = True,
+) -> dict[str, Any]:
+  """Snapshots valid deliverables and binds `summary` only to matching SHA-256 digests."""
+  existing = guard_state.incumbent_bundle
+  audit_ok = bool(audit.get("ok", True))
+  audit_digests = dict(audit.get("digests") or {})
+  can_promote = audit_ok and _claims_non_regressing(
+      claims_ok, claims_unresolved, existing
+  )
+
+  if can_promote:
+    if not target_paths and not guard_state.has_snapshot:
+      return engineering_guard.capture_state_bundle(
+          guard_state,
+          summary,
+          summary_verified=True,
+          claims_ok=claims_ok,
+          claims_unresolved=claims_unresolved,
+      )
+    if target_paths:
+      snap = (
+          await engineering_guard.snapshot_incumbent_direct(session, guard_state)
+          if _use_default_deliverables(guard_state, target_paths)
+          else await engineering_guard.snapshot_incumbent_direct(
+              session, guard_state, target_paths
+          )
+      )
+      if log_snapshot:
+        await session.log(
+            f"[guard] pre-repair snapshot: ok={snap.get('ok')}"
+            f" reason={snap.get('reason', '')}"
+        )
+      same_as_existing_backup = (
+          guard_state.has_snapshot
+          and bool(audit_digests)
+          and audit_digests == guard_state.snapshot_digests
+      )
+      if snap.get("ok") or same_as_existing_backup:
+        return engineering_guard.capture_state_bundle(
+            guard_state,
+            summary,
+            summary_verified=True,
+            claims_ok=claims_ok,
+            claims_unresolved=claims_unresolved,
+        )
+
+  if guard_state.incumbent_bundle is not None:
+    return guard_state.incumbent_bundle
+  return engineering_guard.capture_state_bundle(
+      guard_state, "", summary_verified=False, claims_ok=False
+  )
 
 
 async def _finalize_post_repair(
@@ -2124,19 +2275,20 @@ async def _finalize_post_repair(
 ) -> str:
   """Validates staged repair output, committing on pass or restoring paired state on failure."""
   target_paths = _effective_target_paths(session, worker, guard_state)
-  explicit_paths = None if guard_state.deliverables else (target_paths or None)
+  use_default = _use_default_deliverables(guard_state, target_paths)
   if target_paths:
     audit_after = (
         await engineering_guard.audit_deliverables_direct(session, guard_state)
-        if explicit_paths is None
+        if use_default
         else await engineering_guard.audit_deliverables_direct(
-            session, guard_state, explicit_paths
+            session, guard_state, target_paths
         )
     )
   else:
     audit_after = {
         "ok": True,
         "checked": [],
+        "digests": {},
         "issues": [],
         "warnings": [],
         "skipped": [],
@@ -2157,19 +2309,54 @@ async def _finalize_post_repair(
           session, guard_state
       )
       restored_set = set(restored.get("restored") or [])
-      expected_set = set(pre_repair_bundle.get("deliverables") or target_paths)
-      full_coverage = bool(restored.get("ok")) and (
-          not expected_set or expected_set <= restored_set
+      expected_set = (
+          set(pre_repair_bundle.get("snapshot_paths") or [])
+          | set(pre_repair_bundle.get("deliverables") or [])
+          | set(target_paths)
+      )
+      expected_digests = dict(pre_repair_bundle.get("snapshot_digests") or {})
+      restored_digests = dict(restored.get("digests") or {})
+      if bool(restored.get("ok")) and expected_digests and not restored_digests:
+        verify_audit = await engineering_guard.audit_deliverables_direct(
+            session, guard_state, list(expected_digests)
+        )
+        restored_digests = dict(verify_audit.get("digests") or {})
+      digests_match = (not expected_digests) or (
+          bool(restored_digests)
+          and all(
+              restored_digests.get(path) == digest
+              for path, digest in expected_digests.items()
+          )
+      )
+      full_coverage = (
+          bool(restored.get("ok"))
+          and (not expected_set or expected_set <= restored_set)
+          and digests_match
       )
       await session.log(
           f"[guard] rollback restore_incumbent: ok={restored.get('ok')}"
           f" full_coverage={full_coverage}"
+          f" digests_match={digests_match}"
           f" restored={restored.get('restored', [])}"
       )
       if full_coverage:
         paired_summary = await engineering_guard.apply_state_bundle(
             session, guard_state, pre_repair_bundle
         )
+        if not pre_repair_bundle.get("summary_verified"):
+          rebuilt_summary = (
+              await engineering_guard.rebuild_unverified_summary_from_disk(
+                  session, guard_state, failure_issues
+              )
+          )
+          session.final_message = rebuilt_summary
+          worker.append_user(
+              "Notice: post-repair check failed "
+              f"({json.dumps(failure_issues)}) and no verified summary was "
+              "paired with the earlier snapshot. Deliverables were restored "
+              "and the summary was rebuilt directly from restored files."
+          )
+          return rebuilt_summary
         if is_final_round and (guard_state.quantities or guard_state.decisions):
           claims_restored = await engineering_guard.reconcile_claims(
               session, guard_state, paired_summary, max_issues=5
@@ -2186,21 +2373,35 @@ async def _finalize_post_repair(
             "pre-repair incumbent snapshot."
         )
         return paired_summary
+      rescan_targets = sorted(expected_set) if expected_set else target_paths
       rescan = (
           await engineering_guard.audit_deliverables_direct(session, guard_state)
-          if explicit_paths is None
+          if _use_default_deliverables(guard_state, rescan_targets)
           else await engineering_guard.audit_deliverables_direct(
-              session, guard_state, explicit_paths
+              session, guard_state, rescan_targets
           )
       )
       restore_err = dict(restored)
       if restored.get("ok") and not full_coverage:
-        missing_cov = sorted(expected_set - restored_set)
-        restore_err["issues"] = [
-            f"partial snapshot coverage; unbacked files: {', '.join(missing_cov)}"
-        ]
+        if not digests_match:
+          restore_err["issues"] = [
+              "restored file SHA-256 digests did not match bound snapshot bundle"
+          ]
+        else:
+          missing_cov = sorted(expected_set - restored_set)
+          restore_err["issues"] = [
+              f"partial snapshot coverage; unbacked files: {', '.join(missing_cov)}"
+          ]
+      readable_paths = [
+          item["path"]
+          for item in (rescan.get("checked") or [])
+          if item.get("ok")
+      ]
+      disk_facts_base = await engineering_guard.extract_readable_facts_summary(
+          session, guard_state, readable_paths
+      )
       degraded = _format_failed_restore_summary(
-          candidate_summary or pre_repair_bundle.get("summary", ""),
+          disk_facts_base,
           restore_err,
           rescan,
       )
@@ -2212,25 +2413,59 @@ async def _finalize_post_repair(
       )
       return degraded
 
+    readable_no_snap = [
+        item["path"]
+        for item in (audit_after.get("checked") or [])
+        if item.get("ok")
+    ]
+    disk_facts_no_snap = await engineering_guard.extract_readable_facts_summary(
+        session, guard_state, readable_no_snap
+    )
     degraded = _format_failed_restore_summary(
-        candidate_summary,
+        disk_facts_no_snap,
         {"issues": ["no verified pre-repair snapshot available"]},
         {**audit_after, "issues": failure_issues},
     )
     session.final_message = degraded
     return degraded
 
-  if guard_state.has_repair_candidate:
-    await engineering_guard.promote_repair_snapshot(session, guard_state)
-
   if guard_state.quantities or guard_state.decisions:
     claims_after = await engineering_guard.reconcile_claims(
         session, guard_state, candidate_summary, max_issues=5
     )
-    if not claims_after.get("ok") and is_final_round:
-      candidate_summary = _qualify_unresolved_claims(
-          candidate_summary, claims_after
+  else:
+    claims_after = {"ok": True, "issues": [], "counts": {}}
+  claims_after_ok = bool(claims_after.get("ok", True))
+  claims_after_unres = int((claims_after.get("counts") or {}).get("unresolved", 0))
+
+  if guard_state.has_repair_candidate:
+    after_digests = dict(audit_after.get("digests") or {})
+    candidate_matches_final = bool(after_digests) and (
+        guard_state.repair_candidate_digests == after_digests
+    )
+    if _claims_non_regressing(
+        claims_after_ok, claims_after_unres, pre_repair_bundle
+    ) and candidate_matches_final:
+      promoted = await engineering_guard.promote_repair_snapshot(
+          session, guard_state
       )
+      if promoted.get("ok"):
+        engineering_guard.capture_state_bundle(
+            guard_state,
+            candidate_summary,
+            summary_verified=True,
+            claims_ok=claims_after_ok,
+            claims_unresolved=claims_after_unres,
+        )
+    else:
+      guard_state.has_repair_candidate = False
+      guard_state.repair_candidate_paths = []
+      guard_state.repair_candidate_digests = {}
+
+  if not claims_after_ok and is_final_round:
+    candidate_summary = _qualify_unresolved_claims(
+        candidate_summary, claims_after
+    )
 
   session.final_message = candidate_summary
   return candidate_summary
@@ -2274,25 +2509,24 @@ async def solve(session: taskbridge.Session) -> str:
                   await engineering_guard.audit_deliverables_direct(
                       session, guard_state
                   )
-                  if guard_state.deliverables
+                  if _use_default_deliverables(guard_state, target_pre)
                   else await engineering_guard.audit_deliverables_direct(
                       session, guard_state, target_pre
                   )
               )
               if target_pre
-              else {"ok": True, "checked": [], "issues": []}
+              else {"ok": True, "checked": [], "digests": {}, "issues": []}
           )
-          if audit_pre.get("ok") and target_pre:
-            if guard_state.deliverables:
-              await engineering_guard.snapshot_incumbent_direct(
-                  session, guard_state
-              )
-            else:
-              await engineering_guard.snapshot_incumbent_direct(
-                  session, guard_state, target_pre
-              )
-          pre_bundle = engineering_guard.capture_state_bundle(
-              guard_state, summary
+          pre_unres = int((claims.get("counts") or {}).get("unresolved", 0))
+          pre_bundle = await _prepare_pre_repair_bundle(
+              session,
+              guard_state,
+              target_pre,
+              audit_pre,
+              False,
+              summary,
+              claims_unresolved=pre_unres,
+              log_snapshot=False,
           )
           repair_prompt = _build_repair_prompt(audit_pre, claims, "", 1)
           guard_state.in_repair = True
@@ -2323,8 +2557,6 @@ async def solve(session: taskbridge.Session) -> str:
     return summary or session.final_message
 
   min_verify_time = max(240.0, worker.finish_margin * 2.5)
-  incumbent_claims_ok = False
-  saved_bundle: dict[str, Any] | None = None
   for round_idx in range(1, MAX_VERIFY_ROUNDS + 1):
     left = session.time_left()
     if left is not None and left < min_verify_time:
@@ -2346,7 +2578,7 @@ async def solve(session: taskbridge.Session) -> str:
           await engineering_guard.audit_deliverables_direct(
               session, guard_state
           )
-          if guard_state.deliverables
+          if _use_default_deliverables(guard_state, target_paths)
           else await engineering_guard.audit_deliverables_direct(
               session, guard_state, target_paths
           )
@@ -2355,6 +2587,7 @@ async def solve(session: taskbridge.Session) -> str:
       audit = {
           "ok": True,
           "checked": [],
+          "digests": {},
           "issues": [],
           "warnings": [],
           "skipped": [],
@@ -2368,6 +2601,7 @@ async def solve(session: taskbridge.Session) -> str:
     else:
       claims = {"ok": True, "issues": [], "warnings": [], "counts": {}}
     claims_ok = bool(claims.get("ok", True))
+    claims_unres = int((claims.get("counts") or {}).get("unresolved", 0))
 
     await session.log(
         f"[verify round {round_idx}/{MAX_VERIFY_ROUNDS}] audit"
@@ -2429,30 +2663,16 @@ async def solve(session: taskbridge.Session) -> str:
         f" (audit_ok={audit_ok}, claims_ok={claims_ok})"
     )
 
-    can_promote_snapshot = audit_ok and (
-        saved_bundle is None or claims_ok or not incumbent_claims_ok
+    pre_repair_bundle = await _prepare_pre_repair_bundle(
+        session,
+        guard_state,
+        target_paths,
+        audit,
+        claims_ok,
+        summary,
+        claims_unresolved=claims_unres,
+        log_snapshot=True,
     )
-    if can_promote_snapshot and target_paths:
-      snap = (
-          await engineering_guard.snapshot_incumbent_direct(
-              session, guard_state
-          )
-          if guard_state.deliverables
-          else await engineering_guard.snapshot_incumbent_direct(
-              session, guard_state, target_paths
-          )
-      )
-      await session.log(
-          f"[guard] pre-repair snapshot: ok={snap.get('ok')}"
-          f" reason={snap.get('reason', '')}"
-      )
-    if can_promote_snapshot or saved_bundle is None:
-      saved_bundle = engineering_guard.capture_state_bundle(
-          guard_state, summary
-      )
-      if audit_ok and claims_ok:
-        incumbent_claims_ok = True
-    pre_repair_bundle = saved_bundle
 
     left = session.time_left()
     if left is not None and left < worker.finish_margin + 60:

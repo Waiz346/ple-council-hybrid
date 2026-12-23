@@ -318,14 +318,28 @@ def _resolve_paths(state: GuardState, paths: Any) -> list[str]:
     return list(dict.fromkeys(_resolve_one_path(state, p) for p in paths))
 
 
-def capture_state_bundle(state: GuardState, summary: str) -> dict[str, Any]:
+def capture_state_bundle(
+    state: GuardState,
+    summary: str,
+    *,
+    summary_verified: bool = True,
+    claims_ok: bool = False,
+    claims_unresolved: int = 0,
+) -> dict[str, Any]:
     """Captures a rollback-safe snapshot bundle pairing summary, ledger, and digests.
 
     Intentionally excludes `irreversible_mcp_calls` so external actions are never
-    erased by deliverable rollback.
+    erased by deliverable rollback. When `summary_verified` is False (e.g. a
+    worker snapshot taken mid-run before producing a verified final summary for
+    those exact file digests), rollback must rebuild the summary from the
+    restored files instead of pairing a newer unverified summary with an older
+    backup.
     """
     bundle = {
-        "summary": summary,
+        "summary": summary if summary_verified else "",
+        "summary_verified": bool(summary_verified),
+        "claims_ok": bool(claims_ok),
+        "claims_unresolved": int(claims_unresolved),
         "constraints": copy.deepcopy(state.constraints),
         "deliverables": list(state.deliverables),
         "notes": state.notes,
@@ -454,6 +468,7 @@ def _persist(root, ledger):
 def _audit(targets):
     import ast
     import csv
+    import hashlib
     import json
     import re
     import shutil
@@ -805,11 +820,13 @@ def _audit(targets):
                     pass
 
     checked, all_issues, all_warnings, all_skipped = [], [], [], []
+    digests = {}
     for name, path in targets.items():
         issues, warnings, skipped = [], [], []
         members = [] if path.suffix.lower() == ".zip" else None
         fmt = path.suffix.lower().lstrip(".")
         exists, size = False, 0
+        digest = ""
         if fmt in ("odt", "ods", "odp"):
             issues.append(odf_msg)
         try:
@@ -820,18 +837,22 @@ def _audit(targets):
                 size = path.stat().st_size
                 if size == 0:
                     issues.append("Empty file")
-                elif fmt == "zip":
-                    check_archive(
-                        path,
-                        fmt,
-                        issues,
-                        warnings,
-                        skipped,
-                        members=members,
-                        depth=0,
-                    )
                 else:
-                    validate(path, fmt, size, issues, warnings, skipped, depth=0)
+                    with path.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    digests[name] = digest
+                    if fmt == "zip":
+                        check_archive(
+                            path,
+                            fmt,
+                            issues,
+                            warnings,
+                            skipped,
+                            members=members,
+                            depth=0,
+                        )
+                    else:
+                        validate(path, fmt, size, issues, warnings, skipped, depth=0)
         except Exception as exc:  # noqa: BLE001 - isolate parser failures per deliverable
             issues.append(f"{type(exc).__name__}: {exc}")
         record = {
@@ -842,6 +863,8 @@ def _audit(targets):
             "ok": not issues,
             "issues": issues,
         }
+        if digest:
+            record["sha256"] = digest
         if warnings:
             record["warnings"] = warnings
         if skipped:
@@ -857,6 +880,7 @@ def _audit(targets):
     return {
         "ok": not all_issues,
         "checked": checked,
+        "digests": digests,
         "issues": all_issues,
         "warnings": all_warnings,
         "skipped": all_skipped,
@@ -959,7 +983,17 @@ def _restore(root, targets, slot="incumbent_backup"):
                 restored.append(name)
             except (OSError, ValueError) as exc:
                 issues.append(f"{name}: {exc}")
-    return {"ok": not issues, "restored": restored, "issues": issues}
+    restored_digests = {
+        name: manifest[stored]["sha256"]
+        for stored, name in expected.items()
+        if name in restored
+    }
+    return {
+        "ok": not issues,
+        "restored": restored,
+        "digests": restored_digests,
+        "issues": issues,
+    }
 
 
 def _promote_slot(root, _targets, slot="repair_candidate_backup"):
@@ -1353,6 +1387,270 @@ def _inspect_claims(targets, claims_spec):
     return {"ok": True, "digests": digests, "sources": sources, "docs": docs}
 
 
+def _extract_restored_facts(targets):
+    import csv
+    import hashlib
+    import io
+    import json
+    import math
+    import re
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from pathlib import Path
+
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+
+    unit_tokens = {
+        "kw": "kW",
+        "mw": "MW",
+        "w": "W",
+        "kwh": "kWh",
+        "mwh": "MWh",
+        "va": "VA",
+        "kva": "kVA",
+        "mva": "MVA",
+        "v": "V",
+        "kv": "kV",
+        "a": "A",
+        "ka": "kA",
+        "ohm": "ohm",
+        "hz": "Hz",
+        "gpm": "GPM",
+        "gpd": "GPD",
+        "gal": "gal",
+        "kgal": "kgal",
+        "cfm": "CFM",
+        "l/s": "L/s",
+        "m3/s": "m3/s",
+        "m3/h": "m3/h",
+        "mpa": "MPa",
+        "kpa": "kPa",
+        "pa": "Pa",
+        "gpa": "GPa",
+        "psi": "psi",
+        "ksi": "ksi",
+        "bar": "bar",
+        "kn": "kN",
+        "n": "N",
+        "mn": "MN",
+        "knm": "kN-m",
+        "kip": "kips",
+        "kips": "kips",
+        "kg": "kg",
+        "g": "g",
+        "lb": "lb",
+        "lbs": "lbs",
+        "ton": "ton",
+        "tons": "tons",
+        "tr": "TR",
+        "hp": "HP",
+        "m": "m",
+        "mm": "mm",
+        "cm": "cm",
+        "km": "km",
+        "ft": "ft",
+        "in": "in",
+        "m2": "m2",
+        "ft2": "ft2",
+        "mm2": "mm2",
+        "s": "s",
+        "min": "min",
+        "hr": "hr",
+        "h": "h",
+        "degf": "degF",
+        "degc": "degC",
+        "k": "K",
+        "usd": "USD",
+        "$": "USD",
+        "pct": "%",
+        "percent": "%",
+        "%": "%",
+        "btuh": "Btu/h",
+        "mbtuh": "MBtu/h",
+        "mbh": "MBH",
+    }
+
+    def fmt_num(v):
+        if isinstance(v, int) and not isinstance(v, bool):
+            return str(v)
+        fv = float(v)
+        if not math.isfinite(fv):
+            return str(v)
+        if fv == int(fv) and abs(fv) < 1e15:
+            return str(int(fv))
+        return f"{fv:.6g}"
+
+    def fmt_kv(key, val):
+        k = str(key).strip()
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            v_str = fmt_num(val)
+            kl = k.lower()
+            if kl in unit_tokens:
+                u = k if any(c.isupper() for c in k) else unit_tokens[kl]
+                return f"{v_str}%" if u == "%" else f"{v_str} {u}"
+            parts = [p for p in re.split(r"[_\-\s]+", k) if p]
+            if len(parts) >= 2 and parts[-1].lower() in unit_tokens:
+                raw_u = parts[-1]
+                u = raw_u if any(c.isupper() for c in raw_u) else unit_tokens[raw_u.lower()]
+                return f"{k} = {v_str}%" if u == "%" else f"{k} = {v_str} {u}"
+            return f"{k} = {v_str}"
+        sval = str(val).strip().replace("\n", " ")
+        if len(sval) > 140:
+            sval = sval[:137] + "..."
+        return f"{k} = {sval}" if k else sval
+
+    def flatten_scalars(obj, prefix="", depth=0, out=None):
+        if out is None:
+            out = []
+        if len(out) >= 20 or depth > 3:
+            return out
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                label = f"{prefix}.{k}" if (prefix and str(k).lower() not in unit_tokens) else str(k)
+                if isinstance(v, (dict, list)):
+                    flatten_scalars(v, label, depth + 1, out)
+                else:
+                    out.append(fmt_kv(label, v))
+                if len(out) >= 20:
+                    break
+        elif isinstance(obj, list):
+            for idx, v in enumerate(obj[:8]):
+                label = f"{prefix}[{idx}]" if prefix else f"[{idx}]"
+                if isinstance(v, (dict, list)):
+                    flatten_scalars(v, label, depth + 1, out)
+                else:
+                    out.append(fmt_kv(label, v))
+                if len(out) >= 20:
+                    break
+        else:
+            out.append(fmt_kv(prefix, obj))
+        return out
+
+    def summarize_bytes(raw, fmt, size):
+        if fmt == "json" and size <= 4 * 1024 * 1024:
+            parsed = json.loads(raw.decode("utf-8", "replace"))
+            items = flatten_scalars(parsed)
+            return "; ".join(items) if items else "(empty JSON)"
+        if fmt in ("jsonl", "ndjson") and size <= 4 * 1024 * 1024:
+            lines = [ln.strip() for ln in raw.decode("utf-8", "replace").splitlines() if ln.strip()]
+            if not lines:
+                return "(empty JSONL)"
+            items = flatten_scalars(json.loads(lines[-1]))
+            return "; ".join(items[:12])
+        if fmt == "toml" and tomllib is not None and size <= 4 * 1024 * 1024:
+            items = flatten_scalars(tomllib.loads(raw.decode("utf-8", "replace")))
+            return "; ".join(items) if items else "(empty TOML)"
+        if fmt in ("csv", "tsv") and size <= 4 * 1024 * 1024:
+            delim = "\t" if fmt == "tsv" else ","
+            rows = [
+                r
+                for r in csv.reader(io.StringIO(raw.decode("utf-8", "replace")), delimiter=delim)
+                if any(c.strip() for c in r)
+            ]
+            if not rows:
+                return "(empty CSV)"
+            hdr = rows[0]
+            parts = []
+            for r in rows[1:4]:
+                row_pairs = []
+                for col, cell in zip(hdr, r, strict=False):
+                    cs = cell.strip()
+                    if not cs:
+                        continue
+                    try:
+                        num = float(cs.replace(",", ""))
+                        row_pairs.append(fmt_kv(col, int(num) if num.is_integer() else num))
+                    except ValueError:
+                        row_pairs.append(fmt_kv(col, cs))
+                if row_pairs:
+                    parts.append(", ".join(row_pairs[:8]))
+            return " | ".join(parts) if parts else ", ".join(hdr[:8])
+        if fmt == "xlsx" and size <= 16 * 1024 * 1024:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                shared = []
+                if "xl/sharedStrings.xml" in zf.namelist():
+                    sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    for si in sroot.findall(".//{*}si"):
+                        shared.append("".join(t.text or "" for t in si.findall(".//{*}t")))
+                sheets = sorted(
+                    n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+                )[:2]
+                pairs = []
+                for sname in sheets:
+                    wroot = ET.fromstring(zf.read(sname))
+                    for row_el in wroot.findall(".//{*}row"):
+                        vals = []
+                        for c_el in row_el.findall("{*}c"):
+                            ctype = c_el.attrib.get("t", "")
+                            v_el = c_el.find("{*}v")
+                            is_el = c_el.find("{*}is")
+                            if ctype == "s" and v_el is not None and (v_el.text or "").isdigit():
+                                idx = int(v_el.text)
+                                vals.append(shared[idx] if idx < len(shared) else "")
+                            elif ctype == "inlineStr" and is_el is not None:
+                                vals.append("".join(t.text or "" for t in is_el.findall(".//{*}t")))
+                            elif v_el is not None and v_el.text is not None:
+                                vals.append(v_el.text.strip())
+                        vals = [v.strip() for v in vals if v and v.strip()]
+                        if len(vals) >= 2:
+                            try:
+                                num = float(vals[1])
+                                pairs.append(fmt_kv(vals[0], int(num) if num.is_integer() else num))
+                            except ValueError:
+                                pairs.append(fmt_kv(vals[0], vals[1]))
+                        if len(pairs) >= 12:
+                            break
+                return "; ".join(pairs) if pairs else f"XLSX ({size} bytes)"
+        if fmt == "docx" and size <= 16 * 1024 * 1024:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                if "word/document.xml" in zf.namelist():
+                    droot = ET.fromstring(zf.read("word/document.xml"))
+                    paras = []
+                    for p_el in droot.findall(".//{*}p"):
+                        txt = "".join(t.text or "" for t in p_el.findall(".//{*}t")).strip()
+                        if txt:
+                            paras.append(txt)
+                        if len(paras) >= 6:
+                            break
+                    joined = " ".join(paras)
+                    return joined[:360] + ("..." if len(joined) > 360 else "")
+        if fmt in ("md", "txt", "xml", "svg", "yaml", "yml") and size <= 2 * 1024 * 1024:
+            lines = [ln.strip() for ln in raw.decode("utf-8", "replace").splitlines() if ln.strip()][:6]
+            joined = " ".join(lines)
+            return joined[:360] + ("..." if len(joined) > 360 else "")
+        return f"{fmt or 'binary'} file ({size} bytes)"
+
+    files_out = []
+    for name, path in targets.items():
+        if not path.is_file():
+            files_out.append({"path": name, "ok": False, "summary": "missing on disk"})
+            continue
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        fmt = path.suffix.lower().lstrip(".")
+        try:
+            if fmt == "zip" and size <= 64 * 1024 * 1024 and zipfile.is_zipfile(path):
+                mem_parts = []
+                with zipfile.ZipFile(path) as zf:
+                    for info in [i for i in zf.infolist() if not i.is_dir()][:8]:
+                        mfmt = Path(info.filename).suffix.lower().lstrip(".")
+                        if info.file_size <= 4 * 1024 * 1024:
+                            msum = summarize_bytes(zf.read(info.filename), mfmt, info.file_size)
+                            mem_parts.append(f"{info.filename}: {msum}")
+                summary = " | ".join(mem_parts) if mem_parts else f"ZIP archive ({size} bytes)"
+            else:
+                raw = path.read_bytes() if size <= 16 * 1024 * 1024 else b""
+                summary = summarize_bytes(raw, fmt, size) if raw else f"{fmt or 'file'} ({size} bytes)"
+        except Exception as exc:  # noqa: BLE001
+            summary = f"{fmt or 'file'} ({size} bytes; preview error: {type(exc).__name__})"
+        files_out.append({"path": name, "sha256": digest, "size": size, "ok": True, "summary": summary})
+    return {"ok": True, "files": files_out}
+
+
 def _build_remote_python_cmd(operation: Any, payload: str) -> str:
     source = (
         inspect.getsource(operation)
@@ -1374,7 +1672,7 @@ def _build_remote_python_cmd(operation: Any, payload: str) -> str:
 
 async def _execute(session: Any, state: GuardState, operation: Any, paths: Any = (), **fields: Any) -> dict[str, Any]:
     """Send one standalone operation. Read-only inspections need no scratch directory."""
-    read_only_ops = (_audit, _inspect_claims)
+    read_only_ops = (_audit, _inspect_claims, _extract_restored_facts)
     payload = json.dumps(
         {
             "session_id": None if operation in read_only_ops else state.session_id,
@@ -1447,6 +1745,9 @@ async def snapshot_incumbent_direct(
             state.has_snapshot = True
             state.snapshot_paths = targets
             state.snapshot_digests = dict(result.get("digests") or {})
+            # Bind ledger + digests immediately to this snapshot with summary_verified=False
+            # until solve() confirms a produced final summary matches these exact digests.
+            capture_state_bundle(state, "", summary_verified=False)
     return result
 
 
@@ -1476,6 +1777,62 @@ async def restore_incumbent(session: Any, state: GuardState) -> dict[str, Any]:
     if "restored" not in result:
         return {"ok": False, "restored": [], "issues": [result["reason"]]}
     return result
+
+
+async def rebuild_unverified_summary_from_disk(
+    session: Any,
+    state: GuardState,
+    failure_issues: list[str] | None = None,
+) -> str:
+    """Rebuilds a summary directly from restored files when snapshot-answer pairing is unverified."""
+    targets = list(state.snapshot_paths or state.deliverables)
+    extracted = (
+        await _execute(session, state, _extract_restored_facts, targets)
+        if (targets and hasattr(session, "exec"))
+        else {"ok": False, "files": []}
+    )
+    lines = [
+        "### Unverified Snapshot Recovery Summary",
+        (
+            "Warning: post-repair verification failed and no verified summary was"
+            " paired with the restored snapshot. Reported values below were"
+            " rebuilt directly from the restored deliverable files on disk:"
+        ),
+    ]
+    for entry in extracted.get("files") or []:
+        p = str(entry.get("path", ""))
+        base = posixpath.basename(p.replace("\\", "/")) or p
+        lines.append(f"- `{base}`: {entry.get('summary', '')}")
+    if state.quantities or state.decisions:
+        claims = await reconcile_claims(session, state, "", max_issues=5)
+        table = render_verified_quantities_table(claims)
+        if table:
+            lines.extend(["", table])
+    if failure_issues:
+        lines.append(
+            f"- Rollback trigger: {'; '.join(str(x) for x in failure_issues[:3])}"
+        )
+    return "\n".join(lines).strip()
+
+
+async def extract_readable_facts_summary(
+    session: Any,
+    state: GuardState,
+    paths: list[str],
+) -> str:
+    """Extracts a factual summary from readable on-disk files after partial/failed rollback."""
+    if not paths or not hasattr(session, "exec"):
+        return ""
+    extracted = await _execute(session, state, _extract_restored_facts, paths)
+    file_entries = [e for e in (extracted.get("files") or []) if e.get("ok")]
+    if not file_entries:
+        return ""
+    lines = ["Current readable deliverable values on disk:"]
+    for entry in file_entries:
+        p = str(entry.get("path", ""))
+        base = posixpath.basename(p.replace("\\", "/")) or p
+        lines.append(f"- `{base}`: {entry.get('summary', '')}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
