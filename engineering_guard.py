@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import copy
 import inspect
@@ -819,6 +820,23 @@ def _audit(targets):
                 while stream.read(65536):
                     pass
 
+    def list_dir_files(root_dir):
+        root_res = root_dir.resolve()
+        out = []
+        for f in sorted(root_dir.rglob("*"), key=lambda p: p.relative_to(root_dir).as_posix()):
+            rel_parts = f.relative_to(root_dir).parts
+            if any(pt.startswith(".") or pt == "__pycache__" for pt in rel_parts):
+                continue
+            if not f.is_file():
+                continue
+            try:
+                if not f.resolve().is_relative_to(root_res):
+                    continue
+            except OSError:
+                continue
+            out.append((f.relative_to(root_dir).as_posix(), f))
+        return out
+
     checked, all_issues, all_warnings, all_skipped = [], [], [], []
     digests = {}
     for name, path in targets.items():
@@ -830,29 +848,76 @@ def _audit(targets):
         if fmt in ("odt", "ods", "odp"):
             issues.append(odf_msg)
         try:
-            exists = path.is_file()
-            if not exists:
-                issues.append("Missing file")
-            else:
-                size = path.stat().st_size
-                if size == 0:
-                    issues.append("Empty file")
-                else:
-                    with path.open("rb") as stream:
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if path.is_dir():
+                exists = True
+                fmt = "dir"
+                dir_files = list_dir_files(path)
+                members = [rel for rel, _ in dir_files[:max_listed_members]]
+                sizes_map = {rel: f.stat().st_size for rel, f in dir_files}
+                size = sum(sizes_map.values())
+                if not dir_files or size == 0:
+                    issues.append("Directory contains no non-empty files")
+                elif len(dir_files) > max_zip_members or size > max_zip_bytes:
+                    tree_h = hashlib.sha256()
+                    for rel, f in dir_files:
+                        st = f.stat()
+                        tree_h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+                    digest = tree_h.hexdigest()
                     digests[name] = digest
-                    if fmt == "zip":
-                        check_archive(
-                            path,
-                            fmt,
-                            issues,
-                            warnings,
-                            skipped,
-                            members=members,
-                            depth=0,
-                        )
+                    skipped.append(
+                        f"Directory member inspection skipped ({len(dir_files)} files, {size} bytes exceeds budget)"
+                    )
+                else:
+                    tree_h = hashlib.sha256()
+                    for rel, f in dir_files:
+                        fsize = sizes_map[rel]
+                        with f.open("rb") as fh:
+                            fsha = hashlib.file_digest(fh, "sha256").hexdigest()
+                        tree_h.update(f"{rel}\0{fsize}\0{fsha}\n".encode())
+                        mfmt = f.suffix.lower().lstrip(".")
+                        missues, mwarnings, mskipped = [], [], []
+                        if mfmt in ("odt", "ods", "odp"):
+                            missues.append(odf_msg)
+                        elif fsize == 0:
+                            missues.append("Empty file")
+                        elif mfmt == "zip":
+                            check_archive(
+                                f, mfmt, missues, mwarnings, mskipped, depth=1, label=f"{rel}: "
+                            )
+                        else:
+                            validate(
+                                f, mfmt, fsize, missues, mwarnings, mskipped, depth=1, label=f"{rel}: "
+                            )
+                        issues.extend(f"dir member '{rel}': {i}" for i in missues)
+                        for w in mwarnings:
+                            add_warn(warnings, f"dir member '{rel}': {w}")
+                        skipped.extend(f"dir member '{rel}': {s}" for s in mskipped)
+                    digest = tree_h.hexdigest()
+                    digests[name] = digest
+            else:
+                exists = path.is_file()
+                if not exists:
+                    issues.append("Missing file")
+                else:
+                    size = path.stat().st_size
+                    if size == 0:
+                        issues.append("Empty file")
                     else:
-                        validate(path, fmt, size, issues, warnings, skipped, depth=0)
+                        with path.open("rb") as stream:
+                            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                        digests[name] = digest
+                        if fmt == "zip":
+                            check_archive(
+                                path,
+                                fmt,
+                                issues,
+                                warnings,
+                                skipped,
+                                members=members,
+                                depth=0,
+                            )
+                        else:
+                            validate(path, fmt, size, issues, warnings, skipped, depth=0)
         except Exception as exc:  # noqa: BLE001 - isolate parser failures per deliverable
             issues.append(f"{type(exc).__name__}: {exc}")
         record = {
@@ -894,10 +959,32 @@ def _snapshot(root, targets, slot="incumbent_backup"):
     import tempfile
     from pathlib import Path
 
+    def list_dir_files(root_dir):
+        root_res = root_dir.resolve()
+        out = []
+        for f in sorted(root_dir.rglob("*"), key=lambda p: p.relative_to(root_dir).as_posix()):
+            rel_parts = f.relative_to(root_dir).parts
+            if any(pt.startswith(".") or pt == "__pycache__" for pt in rel_parts):
+                continue
+            if not f.is_file() or not f.resolve().is_relative_to(root_res):
+                continue
+            out.append((f.relative_to(root_dir).as_posix(), f))
+        return out
+
     free = shutil.disk_usage(tempfile.gettempdir()).free
     if free < 250 * 1024 * 1024:
         return {"ok": False, "reason": "insufficient_free_space"}
-    sizes = {name: path.stat().st_size for name, path in targets.items()}
+    dir_entries = {}
+    sizes = {}
+    for name, path in targets.items():
+        if path.is_dir():
+            dfiles = list_dir_files(path)
+            if len(dfiles) > 100:
+                return {"ok": False, "reason": "directory_too_many_files"}
+            dir_entries[name] = [(rel, f, f.stat().st_size) for rel, f in dfiles]
+            sizes[name] = sum(sz for _, _, sz in dir_entries[name])
+        else:
+            sizes[name] = path.stat().st_size
     total = sum(sizes.values())
     if total > 100 * 1024 * 1024:
         return {"ok": False, "reason": "backup_too_large"}
@@ -909,18 +996,44 @@ def _snapshot(root, targets, slot="incumbent_backup"):
         pending.mkdir()
         manifest = {}
         for index, (name, path) in enumerate(targets.items()):
-            stored = pending / f"{index}_{path.name}"
-            shutil.copy2(path, stored)
-            if stored.stat().st_size != sizes[name]:
-                raise ValueError(f"File changed during snapshot: {name}")
-            with stored.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            manifest[stored.name] = {
-                "path": name,
-                "size": sizes[name],
-                "sha256": digest,
-            }
-            digests[name] = digest
+            if name in dir_entries:
+                stored = pending / f"{index}_dir"
+                stored.mkdir()
+                tree_h = hashlib.sha256()
+                files_meta = {}
+                for rel, src_f, expected_sz in dir_entries[name]:
+                    dst_f = stored / rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    if dst_f.stat().st_size != expected_sz:
+                        raise ValueError(f"File changed during snapshot: {name}/{rel}")
+                    with dst_f.open("rb") as stream:
+                        fsha = hashlib.file_digest(stream, "sha256").hexdigest()
+                    tree_h.update(f"{rel}\0{expected_sz}\0{fsha}\n".encode())
+                    files_meta[rel] = {"size": expected_sz, "sha256": fsha}
+                digest = tree_h.hexdigest()
+                manifest[stored.name] = {
+                    "path": name,
+                    "kind": "dir",
+                    "size": sizes[name],
+                    "sha256": digest,
+                    "files": files_meta,
+                }
+                digests[name] = digest
+            else:
+                stored = pending / f"{index}_{path.name}"
+                shutil.copy2(path, stored)
+                if stored.stat().st_size != sizes[name]:
+                    raise ValueError(f"File changed during snapshot: {name}")
+                with stored.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                manifest[stored.name] = {
+                    "path": name,
+                    "kind": "file",
+                    "size": sizes[name],
+                    "sha256": digest,
+                }
+                digests[name] = digest
         (pending / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
         # Publish only a complete snapshot, keeping the old one on copy failure.
@@ -951,41 +1064,75 @@ def _restore(root, targets, slot="incumbent_backup"):
 
     backup = root / slot
     manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
-    expected = {
-        f"{i}_{path.name}": name for i, (name, path) in enumerate(targets.items())
+    by_path = {
+        entry["path"]: (stored, entry)
+        for stored, entry in manifest.items()
+        if isinstance(entry, dict) and "path" in entry
     }
-    if not expected or set(manifest) != set(expected):
+    if not targets or len(by_path) != len(manifest) or set(by_path) != set(targets):
         raise ValueError("Snapshot manifest does not match snapshot paths")
 
-    def verify(path, entry):
+    def verify_file(path, size, sha256, label):
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if path.stat().st_size != entry["size"] or digest != entry["sha256"]:
-            raise ValueError(f"Size or SHA-256 mismatch: {entry['path']}")
+        if path.stat().st_size != size or digest != sha256:
+            raise ValueError(f"Size or SHA-256 mismatch: {label}")
 
     restored, issues = [], []
     with tempfile.TemporaryDirectory(dir=root) as staging:
         # Verify all staged copies before replacing any destination. A cross-device
         # rename must fail safely rather than write a partial file in the workdir.
-        for stored, name in expected.items():
-            entry = manifest[stored]
-            if entry["path"] != name:
-                raise ValueError(f"Unexpected destination for {stored}")
-            pending = Path(staging) / stored
-            shutil.copy2(backup / stored, pending)
-            verify(pending, entry)
-        for stored, name in expected.items():
-            path = targets[name]
+        for name in targets:
+            stored, entry = by_path[name]
+            if entry.get("kind") == "dir":
+                pending_dir = Path(staging) / stored
+                pending_dir.mkdir()
+                tree_h = hashlib.sha256()
+                files_meta = entry.get("files") or {}
+                for rel in sorted(files_meta):
+                    fmeta = files_meta[rel]
+                    dst_f = pending_dir / rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(backup / stored / rel, dst_f)
+                    verify_file(dst_f, fmeta["size"], fmeta["sha256"], f"{name}/{rel}")
+                    tree_h.update(f"{rel}\0{fmeta['size']}\0{fmeta['sha256']}\n".encode())
+                if tree_h.hexdigest() != entry["sha256"]:
+                    raise ValueError(f"Directory digest mismatch: {name}")
+            else:
+                pending = Path(staging) / stored
+                shutil.copy2(backup / stored, pending)
+                verify_file(pending, entry["size"], entry["sha256"], name)
+        for name, path in targets.items():
+            stored, entry = by_path[name]
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                (Path(staging) / stored).replace(path)
-                verify(path, manifest[stored])
+                if entry.get("kind") == "dir":
+                    if path.exists() and not path.is_dir():
+                        path.unlink()
+                    path.mkdir(parents=True, exist_ok=True)
+                    files_meta = entry.get("files") or {}
+                    root_res = path.resolve()
+                    for existing in sorted(path.rglob("*"), reverse=True):
+                        rel_parts = existing.relative_to(path).parts
+                        if any(pt.startswith(".") or pt == "__pycache__" for pt in rel_parts):
+                            continue
+                        rel_s = existing.relative_to(path).as_posix()
+                        if existing.is_file() and existing.resolve().is_relative_to(root_res) and rel_s not in files_meta:
+                            existing.unlink()
+                    for rel, fmeta in sorted(files_meta.items()):
+                        dest_f = path / rel
+                        dest_f.parent.mkdir(parents=True, exist_ok=True)
+                        (Path(staging) / stored / rel).replace(dest_f)
+                        verify_file(dest_f, fmeta["size"], fmeta["sha256"], f"{name}/{rel}")
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    (Path(staging) / stored).replace(path)
+                    verify_file(path, entry["size"], entry["sha256"], name)
                 restored.append(name)
             except (OSError, ValueError) as exc:
                 issues.append(f"{name}: {exc}")
     restored_digests = {
-        name: manifest[stored]["sha256"]
-        for stored, name in expected.items()
+        name: by_path[name][1]["sha256"]
+        for name in targets
         if name in restored
     }
     return {
@@ -1412,14 +1559,24 @@ def _extract_restored_facts(targets):
         "va": "VA",
         "kva": "kVA",
         "mva": "MVA",
+        "var": "var",
+        "kvar": "kvar",
+        "mvar": "Mvar",
         "v": "V",
         "kv": "kV",
         "a": "A",
         "ka": "kA",
+        "ma": "mA",
         "ohm": "ohm",
+        "kohm": "kohm",
+        "mohm": "mohm",
+        "kcmil": "kcmil",
+        "mcm": "kcmil",
         "hz": "Hz",
         "gpm": "GPM",
         "gpd": "GPD",
+        "mgd": "MGD",
+        "cfs": "cfs",
         "gal": "gal",
         "kgal": "kgal",
         "cfm": "CFM",
@@ -1432,11 +1589,17 @@ def _extract_restored_facts(targets):
         "gpa": "GPa",
         "psi": "psi",
         "ksi": "ksi",
+        "psf": "psf",
+        "ksf": "ksf",
+        "plf": "plf",
+        "klf": "klf",
+        "pcf": "pcf",
         "bar": "bar",
         "kn": "kN",
         "n": "N",
         "mn": "MN",
         "knm": "kN-m",
+        "nm": "N-m",
         "kip": "kips",
         "kips": "kips",
         "kg": "kg",
@@ -1455,7 +1618,16 @@ def _extract_restored_facts(targets):
         "in": "in",
         "m2": "m2",
         "ft2": "ft2",
+        "in2": "in2",
+        "in3": "in3",
+        "in4": "in4",
+        "cm2": "cm2",
+        "cm4": "cm4",
         "mm2": "mm2",
+        "mm4": "mm4",
+        "acre": "acre",
+        "acres": "acres",
+        "ha": "ha",
         "s": "s",
         "min": "min",
         "hr": "hr",
@@ -1625,6 +1797,45 @@ def _extract_restored_facts(targets):
 
     files_out = []
     for name, path in targets.items():
+        if path.is_dir():
+            root_res = path.resolve()
+            dfiles = []
+            for f in sorted(path.rglob("*"), key=lambda p: p.relative_to(path).as_posix()):
+                rel_parts = f.relative_to(path).parts
+                if any(pt.startswith(".") or pt == "__pycache__" for pt in rel_parts):
+                    continue
+                if f.is_file() and f.resolve().is_relative_to(root_res):
+                    dfiles.append((f.relative_to(path).as_posix(), f))
+            if not dfiles:
+                files_out.append({"path": name, "ok": False, "summary": "empty directory"})
+                continue
+            tree_h = hashlib.sha256()
+            total_sz = 0
+            dir_parts = []
+            for rel, f in dfiles:
+                fsz = f.stat().st_size
+                total_sz += fsz
+                with f.open("rb") as fh:
+                    fsha = hashlib.file_digest(fh, "sha256").hexdigest()
+                tree_h.update(f"{rel}\0{fsz}\0{fsha}\n".encode())
+                if len(dir_parts) < 8:
+                    mfmt = f.suffix.lower().lstrip(".")
+                    msum = (
+                        summarize_bytes(f.read_bytes(), mfmt, fsz)
+                        if 0 < fsz <= 4 * 1024 * 1024
+                        else f"{mfmt or 'file'} ({fsz} bytes)"
+                    )
+                    dir_parts.append(f"{rel}: {msum}")
+            files_out.append(
+                {
+                    "path": name,
+                    "sha256": tree_h.hexdigest(),
+                    "size": total_sz,
+                    "ok": True,
+                    "summary": " | ".join(dir_parts),
+                }
+            )
+            continue
         if not path.is_file():
             files_out.append({"path": name, "ok": False, "summary": "missing on disk"})
             continue
@@ -1651,16 +1862,30 @@ def _extract_restored_facts(targets):
     return {"ok": True, "files": files_out}
 
 
+_COMPACT_SRC_CACHE: dict[Any, str] = {}
+
+
+def _compact_fn_source(fn: Any) -> str:
+    cached = _COMPACT_SRC_CACHE.get(fn)
+    if cached is None:
+        unparsed = ast.unparse(ast.parse(inspect.getsource(fn)))
+        cached = re.sub(
+            r"(?m)^( +)", lambda m: " " * (len(m.group(1)) // 4), unparsed
+        )
+        _COMPACT_SRC_CACHE[fn] = cached
+    return cached
+
+
 def _build_remote_python_cmd(operation: Any, payload: str) -> str:
     source = (
-        inspect.getsource(operation)
+        _compact_fn_source(operation)
         + "\n"
-        + inspect.getsource(_container_main)
-        + f"\n_container_main({operation.__name__}, {payload!r})"
+        + _compact_fn_source(_container_main)
+        + f"\n_container_main({operation.__name__},{payload!r})"
     ).encode("utf-8")
     # Compress large operations with a single ASCII base64 layer to stay well
     # under Windows cmd.exe's 8,191-character command-line ceiling.
-    if len(source) > 4000:
+    if len(source) > 3000:
         packed = base64.b64encode(zlib.compress(source, level=9)).decode("ascii")
         return (
             '-c "import base64,zlib;'
@@ -1871,27 +2096,67 @@ _UNIT_ALIASES: dict[str, str] = {
     "gal": "gal",
     "gal/day": "gpd",
     "gpd": "gpd",
+    "mgd": "mgd",
     "gpm": "gpm",
+    "cfs": "cfs",
+    "ft3/s": "cfs",
     "cfm": "cfm",
     "l/s": "l/s",
+    "l/min": "l/min",
+    "lpm": "l/min",
     "m3/s": "m3/s",
     "m3/h": "m3/h",
     "cmh": "m3/h",
+    "m/s": "m/s",
+    "ft/s": "ft/s",
+    "fps": "ft/s",
     "kn-m": "knm",
     "knm": "knm",
     "kn·m": "knm",
+    "n-m": "nm",
+    "nm": "nm",
+    "n·m": "nm",
+    "kip-ft": "kip-ft",
+    "ft-kip": "kip-ft",
+    "ft-kips": "kip-ft",
+    "kip·ft": "kip-ft",
+    "kip-in": "kip-in",
+    "in-kip": "kip-in",
+    "in-kips": "kip-in",
+    "lb-ft": "lb-ft",
+    "ft-lb": "lb-ft",
     "kn": "kn",
+    "n": "n",
+    "mn": "mn",
     "kn/m": "kn/m",
+    "n/m": "n/m",
+    "n/mm": "n/mm",
+    "plf": "plf",
+    "lb/ft": "plf",
+    "lbs/ft": "plf",
+    "klf": "klf",
+    "kip/ft": "klf",
+    "kips/ft": "klf",
     "kip": "kips",
     "kips": "kips",
+    "lbf": "lbf",
     "kg": "kg",
     "g": "g",
     "lb": "lb",
     "lbs": "lb",
+    "pcf": "pcf",
+    "lb/ft3": "pcf",
+    "kn/m3": "kn/m3",
+    "kg/m3": "kg/m3",
     "mpa": "mpa",
     "gpa": "gpa",
     "pa": "pa",
     "kpa": "kpa",
+    "kn/m2": "kn/m2",
+    "psf": "psf",
+    "lb/ft2": "psf",
+    "ksf": "ksf",
+    "kip/ft2": "ksf",
     "psi": "psi",
     "psia": "psia",
     "psig": "psig",
@@ -1901,18 +2166,53 @@ _UNIT_ALIASES: dict[str, str] = {
     "inwg": "inwg",
     "mm": "mm",
     "cm": "cm",
+    "km": "km",
     "m": "m",
     "ft": "ft",
     "in": "in",
+    "mm2": "mm2",
+    "cm2": "cm2",
+    "m2": "m2",
+    "ft2": "ft2",
+    "sqft": "ft2",
+    "sq-ft": "ft2",
+    "in2": "in2",
+    "sq-in": "in2",
+    "acre": "acre",
+    "acres": "acre",
+    "ha": "ha",
+    "kcmil": "kcmil",
+    "mcm": "kcmil",
+    "mm3": "mm3",
+    "cm3": "cm3",
+    "m3": "m3",
+    "ft3": "ft3",
+    "in3": "in3",
+    "yd3": "yd3",
+    "cy": "yd3",
+    "ac-ft": "ac-ft",
+    "mm4": "mm4",
+    "cm4": "cm4",
+    "m4": "m4",
+    "in4": "in4",
     "%": "%",
     "pct": "%",
     "percent": "%",
     "v": "v",
     "kv": "kv",
     "a": "a",
+    "ka": "ka",
+    "ma": "ma",
+    "va": "va",
     "kva": "kva",
+    "mva": "mva",
+    "var": "var",
+    "kvar": "kvar",
+    "mvar": "mvar",
     "ohm": "ohm",
     "ohms": "ohm",
+    "kohm": "kohm",
+    "mohm": "mohm",
     "hz": "hz",
     "rpm": "rpm",
 }
@@ -1933,22 +2233,52 @@ _UNIT_DIMENSIONS: dict[str, str] = {
     "k": "temp",
     "kgal": "volume",
     "gal": "volume",
+    "mm3": "volume",
+    "cm3": "volume",
+    "m3": "volume",
+    "ft3": "volume",
+    "in3": "volume",
+    "yd3": "volume",
+    "ac-ft": "volume",
     "gpd": "flow",
+    "mgd": "flow",
     "gpm": "flow",
+    "cfs": "flow",
     "cfm": "flow",
     "l/s": "flow",
+    "l/min": "flow",
     "m3/s": "flow",
     "m3/h": "flow",
+    "m/s": "velocity",
+    "ft/s": "velocity",
     "knm": "moment",
+    "nm": "moment",
+    "kip-ft": "moment",
+    "kip-in": "moment",
+    "lb-ft": "moment",
+    "kn/m": "line_load",
+    "n/m": "line_load",
+    "n/mm": "line_load",
+    "plf": "line_load",
+    "klf": "line_load",
     "kn": "force",
+    "n": "force",
+    "mn": "force",
     "kips": "force",
+    "lbf": "force",
     "kg": "mass",
     "g": "mass",
     "lb": "mass",
+    "pcf": "density",
+    "kn/m3": "density",
+    "kg/m3": "density",
     "mpa": "pressure",
     "gpa": "pressure",
     "pa": "pressure",
     "kpa": "pressure",
+    "kn/m2": "pressure",
+    "psf": "pressure",
+    "ksf": "pressure",
     "psi": "pressure",
     "psia": "pressure",
     "psig": "pressure",
@@ -1958,15 +2288,37 @@ _UNIT_DIMENSIONS: dict[str, str] = {
     "inwg": "pressure",
     "mm": "length",
     "cm": "length",
+    "km": "length",
     "m": "length",
     "ft": "length",
     "in": "length",
+    "mm2": "area",
+    "cm2": "area",
+    "m2": "area",
+    "ft2": "area",
+    "in2": "area",
+    "acre": "area",
+    "ha": "area",
+    "kcmil": "area",
+    "mm4": "inertia",
+    "cm4": "inertia",
+    "m4": "inertia",
+    "in4": "inertia",
     "%": "ratio",
     "v": "voltage",
     "kv": "voltage",
     "a": "current",
+    "ka": "current",
+    "ma": "current",
+    "va": "apparent_power",
     "kva": "apparent_power",
+    "mva": "apparent_power",
+    "var": "reactive_power",
+    "kvar": "reactive_power",
+    "mvar": "reactive_power",
     "ohm": "resistance",
+    "kohm": "resistance",
+    "mohm": "resistance",
     "hz": "freq",
     "rpm": "speed",
 }
@@ -1987,14 +2339,46 @@ _SUFFIX_UNITS: dict[str, str] = {
     "kgal": "kgal",
     "gal": "gal",
     "gpm": "gpm",
+    "gpd": "gpd",
+    "mgd": "mgd",
+    "cfs": "cfs",
+    "cfm": "cfm",
     "pct": "%",
     "mpa": "mpa",
     "gpa": "gpa",
+    "kpa": "kpa",
+    "psi": "psi",
+    "ksi": "ksi",
+    "psf": "psf",
+    "ksf": "ksf",
+    "plf": "plf",
+    "klf": "klf",
+    "pcf": "pcf",
     "knm": "knm",
     "kn": "kn",
+    "kips": "kips",
+    "kip": "kips",
     "mm": "mm",
+    "cm": "cm",
+    "km": "km",
     "m": "m",
     "ft": "ft",
+    "mm2": "mm2",
+    "cm2": "cm2",
+    "m2": "m2",
+    "ft2": "ft2",
+    "in2": "in2",
+    "in3": "in3",
+    "in4": "in4",
+    "mm4": "mm4",
+    "cm4": "cm4",
+    "kva": "kva",
+    "mva": "mva",
+    "kvar": "kvar",
+    "mvar": "mvar",
+    "kv": "kv",
+    "ka": "ka",
+    "hz": "hz",
 }
 
 _DOC_REF_MASK_RE = re.compile(
@@ -2723,6 +3107,23 @@ async def reconcile_claims(
     prioritized_issues: list[tuple[int, str]] = []
     warnings: list[str] = []
     verified_facts: dict[str, dict[str, Any]] = {}
+    final_message_rewrites: list[dict[str, Any]] = []
+
+    def _format_verified_number(
+        val: float,
+        src_raw: str,
+        precision: int | None,
+        ref_raw: str = "",
+        ref_decimals: int = 0,
+    ) -> str:
+        use_comma = "," in ref_raw and abs(val) >= 1000
+        if isinstance(precision, int) and precision >= 0:
+            return f"{val:,.{precision}f}" if use_comma else f"{val:.{precision}f}"
+        src_dec = _decimals_from_raw(src_raw, default=0)
+        dec = max(0, ref_decimals, src_dec)
+        if dec <= 6 and math.isfinite(val):
+            return f"{val:,.{dec}f}" if use_comma else f"{val:.{dec}f}"
+        return f"{val:,.6g}" if use_comma else f"{val:.6g}"
 
     role_rank = {"governing_limit": 1, "objective": 1, "summary": 2}
 
@@ -2785,6 +3186,21 @@ async def reconcile_claims(
                         mismatched += 1
                         prioritized_issues.append(
                             (prio, f"{label_desc} missing from final_message (empty final_message)")
+                        )
+                        final_message_rewrites.append(
+                            {
+                                "kind": "missing",
+                                "id": qid,
+                                "entity": q.get("entity", ""),
+                                "field": q.get("field") or q.get("label") or qid,
+                                "labels": [
+                                    c for c in (q.get("field", ""), q.get("label", ""), qid) if c
+                                ],
+                                "verified_formatted": _format_verified_number(
+                                    src_val, str(src_info.get("raw", "")), q.get("precision")
+                                ),
+                                "unit": q.get("unit", ""),
+                            }
                         )
                     else:
                         unresolved += 1
@@ -2858,6 +3274,22 @@ async def reconcile_claims(
                             + f" is missing or unlabeled in '{dest}'",
                         )
                     )
+                    if dspec["kind"] == "final_message":
+                        final_message_rewrites.append(
+                            {
+                                "kind": "missing",
+                                "id": qid,
+                                "entity": q.get("entity", ""),
+                                "field": q.get("field") or q.get("label") or qid,
+                                "labels": [
+                                    c for c in (q.get("field", ""), q.get("label", ""), qid) if c
+                                ],
+                                "verified_formatted": _format_verified_number(
+                                    src_val, str(src_info.get("raw", "")), q.get("precision")
+                                ),
+                                "unit": q.get("unit", ""),
+                            }
+                        )
                 else:
                     unresolved += 1
                     warnings.append(f"quantity '{qid}' not found in '{dest}'")
@@ -2887,6 +3319,39 @@ async def reconcile_claims(
                             ),
                         )
                     )
+                    if dspec["kind"] == "final_message":
+                        stale_vals = list(
+                            dict.fromkeys(
+                                c["raw"]
+                                for c in cands
+                                if not _numbers_match(
+                                    src_val,
+                                    float(c["value"]),
+                                    int(c["decimals"]),
+                                    q.get("precision"),
+                                )[0]
+                            )
+                        )
+                        final_message_rewrites.append(
+                            {
+                                "kind": "stale",
+                                "id": qid,
+                                "entity": q.get("entity", ""),
+                                "field": q.get("field") or q.get("label") or qid,
+                                "labels": [
+                                    c for c in (q.get("field", ""), q.get("label", ""), qid) if c
+                                ],
+                                "stale_raws": stale_vals,
+                                "verified_formatted": _format_verified_number(
+                                    src_val,
+                                    str(src_info.get("raw", "")),
+                                    q.get("precision"),
+                                    str(bad_cand["raw"]),
+                                    int(bad_cand["decimals"]),
+                                ),
+                                "unit": q.get("unit", ""),
+                            }
+                        )
 
     # 2. Reconcile required decisions & disposition memos.
     for did, dec in state.decisions.items():
@@ -2978,6 +3443,7 @@ async def reconcile_claims(
         "all_issues": all_issue_msgs,
         "warnings": warnings[:25],
         "facts": verified_facts,
+        "final_message_rewrites": final_message_rewrites,
     }
     state.last_reconcile = result
     return result

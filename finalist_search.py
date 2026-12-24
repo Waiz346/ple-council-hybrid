@@ -40,8 +40,9 @@ _CONSTRAINT_RE = re.compile(
 )
 
 _MEMO_ONLY_RE = re.compile(
-    r"\b(?:disposition\s+memo|permission[- ]to[- ]operate\s+memo|witness\s+test\s+reply|"
-    r"energization\s+reply|compaction\s+acceptance|review\s+memorandum)\b",
+    r"\b(?:(?:disposition|review|acceptance|commissioning|interconnection|compliance|"
+    r"inspection|submittal|resubmittal|peer[- ]review|plan[- ]check)\s+"
+    r"(?:memo|memorandum|reply|letter|response|notice|determination))\b",
     re.IGNORECASE,
 )
 
@@ -238,6 +239,51 @@ def check_feasibility(
             min_margin = rel_margin
             governing_id = cid
     return all_ok, governing_id, min_margin
+
+
+def check_bounds_feasibility(
+    inputs: dict[str, Any], bounds: dict[str, tuple[float, float]]
+) -> tuple[bool, str, float]:
+    """Validates design variables against declared [lo, hi] bounds."""
+    if not bounds:
+        return True, "", math.inf
+    governing_id = ""
+    min_margin = math.inf
+    all_ok = True
+    for bkey, (lo, hi) in bounds.items():
+        gid = f"bounds:{bkey}"
+        if lo > hi or bkey not in inputs or not _is_finite_number(inputs[bkey]):
+            return False, gid, -math.inf
+        val = float(inputs[bkey])
+        scale = max(1.0, abs(float(lo)), abs(float(hi)))
+        raw_margin = min(val - float(lo), float(hi) - val)
+        ok = (float(lo) - 1e-12) <= val <= (float(hi) + 1e-12)
+        rel_margin = raw_margin / scale
+        if not ok:
+            all_ok = False
+        if rel_margin < min_margin:
+            min_margin = rel_margin
+            governing_id = gid
+    return all_ok, governing_id, min_margin
+
+
+def _combined_feasibility(
+    metrics: dict[str, float],
+    constraints: dict[str, tuple[str, float]],
+    inputs: dict[str, Any],
+    bounds: dict[str, tuple[float, float]],
+) -> tuple[bool, str, float]:
+    """Evaluates both metric constraints and input variable bounds."""
+    c_ok, c_gov, c_margin = check_feasibility(metrics, constraints)
+    b_ok, b_gov, b_margin = check_bounds_feasibility(inputs, bounds)
+    all_ok = c_ok and b_ok
+    if not c_ok and b_ok:
+        return False, c_gov, c_margin
+    if not b_ok and c_ok:
+        return False, b_gov, b_margin
+    if b_margin < c_margin:
+        return all_ok, b_gov, b_margin
+    return all_ok, c_gov, c_margin
 
 
 def _primary_objective(record: dict[str, Any], direction: str, obj_field: str) -> float:
@@ -517,7 +563,6 @@ def run_checkpointed_finalist_search(
         if state["evaluated_count"] >= coarse_limit:
             break
         batch = candidates[bidx * batch_size : (bidx + 1) * batch_size]
-        batch_records = []
         batch_complete = True
         for cand in batch:
             cid = str(cand["id"])
@@ -528,10 +573,10 @@ def run_checkpointed_finalist_search(
                 break
             metrics = coarse_eval_fn(cand["inputs"])
             state["evaluated_count"] += 1
-            feasible, gov_id, gov_margin = check_feasibility(
-                metrics, problem.constraints
+            feasible, gov_id, gov_margin = _combined_feasibility(
+                metrics, problem.constraints, cand["inputs"], problem.bounds
             )
-            batch_records.append(
+            state["coarse_records"].append(
                 {
                     "id": cid,
                     "config_family": str(cand.get("config_family", "default")),
@@ -548,12 +593,10 @@ def run_checkpointed_finalist_search(
                 }
             )
             seen_coarse_ids.add(cid)
-        if batch_records:
-            state["coarse_records"].extend(batch_records)
+            save_checkpoint()
         if batch_complete:
             state["completed_batches"].append(bidx)
             completed_set.add(bidx)
-        if batch_records or batch_complete:
             save_checkpoint()
         if not batch_complete:
             break
@@ -571,7 +614,7 @@ def run_checkpointed_finalist_search(
         max_finalists=cap_finalists,
     )
 
-    verified_finalists: list[dict[str, Any]] = list(state["verified_finalists"])
+    verified_finalists: list[dict[str, Any]] = state["verified_finalists"]
     checked_sigs = {
         _rounded_signature(v, problem.rounding) for v in verified_finalists
     }
@@ -584,8 +627,8 @@ def run_checkpointed_finalist_search(
         rounded_in = round_design_inputs(fin["inputs"], problem.rounding)
         ind_metrics = independent_eval_fn(rounded_in)
         state["evaluated_count"] += 1
-        hard_ok, gov_id, gov_margin = check_feasibility(
-            ind_metrics, problem.constraints
+        hard_ok, gov_id, gov_margin = _combined_feasibility(
+            ind_metrics, problem.constraints, rounded_in, problem.bounds
         )
         public_metrics = {
             str(mk): float(mv)
@@ -610,6 +653,7 @@ def run_checkpointed_finalist_search(
             }
         )
         checked_sigs.add(sig)
+        save_checkpoint()
 
     feasible_verified = [f for f in verified_finalists if f["hard_feasible"]]
     # If all 3 initial rounded finalists failed feasibility, check remaining distinct rounded coarse candidates.
@@ -627,8 +671,8 @@ def run_checkpointed_finalist_search(
             rounded_in = round_design_inputs(cand["inputs"], problem.rounding)
             ind_metrics = independent_eval_fn(rounded_in)
             state["evaluated_count"] += 1
-            hard_ok, gov_id, gov_margin = check_feasibility(
-                ind_metrics, problem.constraints
+            hard_ok, gov_id, gov_margin = _combined_feasibility(
+                ind_metrics, problem.constraints, rounded_in, problem.bounds
             )
             public_metrics = {
                 str(mk): float(mv)
@@ -652,6 +696,7 @@ def run_checkpointed_finalist_search(
             }
             verified_finalists.append(entry)
             checked_sigs.add(sig)
+            save_checkpoint()
             if hard_ok:
                 feasible_verified.append(entry)
                 break
@@ -771,8 +816,8 @@ def run_checkpointed_finalist_search(
                 rounded_in = round_design_inputs(rc["inputs"], problem.rounding)
                 ind_metrics = independent_eval_fn(rounded_in)
                 state["evaluated_count"] += 1
-                hard_ok, gov_id, gov_margin = check_feasibility(
-                    ind_metrics, problem.constraints
+                hard_ok, gov_id, gov_margin = _combined_feasibility(
+                    ind_metrics, problem.constraints, rounded_in, problem.bounds
                 )
                 public_metrics = {
                     str(mk): float(mv)
@@ -799,6 +844,7 @@ def run_checkpointed_finalist_search(
                 }
                 verified_finalists.append(entry)
                 checked_sigs.add(sig)
+                save_checkpoint()
                 if hard_ok:
                     feasible_verified.append(entry)
             stop_reason = "bounded_refinement_complete"
@@ -846,23 +892,91 @@ def _is_finite_number(val: Any) -> bool:
     )
 
 
-def _parse_constraints_arg(raw: Any) -> dict[str, tuple[str, float]]:
+_OP_ALIASES: dict[str, str] = {
+    "<=": "<=",
+    "\u2264": "<=",
+    "=<": "<=",
+    "le": "<=",
+    "lte": "<=",
+    "max": "<=",
+    "at_most": "<=",
+    ">=": ">=",
+    "\u2265": ">=",
+    "=>": ">=",
+    "ge": ">=",
+    "gte": ">=",
+    "min": ">=",
+    "at_least": ">=",
+    "<": "<",
+    "lt": "<",
+    ">": ">",
+    "gt": ">",
+    "==": "==",
+    "=": "==",
+    "eq": "==",
+}
+_CONSTRAINT_VAL_KEYS = ("limit", "value", "bound", "threshold", "rhs", "target")
+
+
+def _normalize_constraint_op(raw_op: Any) -> str | None:
+    if not isinstance(raw_op, str):
+        return None
+    return _OP_ALIASES.get(raw_op.strip().lower())
+
+
+def _parse_one_constraint_spec(spec: Any) -> tuple[str, float] | None:
+    if isinstance(spec, (list, tuple)) and len(spec) == 2:
+        op = _normalize_constraint_op(spec[0])
+        if op is not None and _is_finite_number(spec[1]):
+            return (op, float(spec[1]))
+        return None
+    if isinstance(spec, dict):
+        if "op" in spec:
+            op = _normalize_constraint_op(spec["op"])
+            if op is None:
+                return None
+            for vkey in _CONSTRAINT_VAL_KEYS:
+                if vkey in spec and _is_finite_number(spec[vkey]):
+                    return (op, float(spec[vkey]))
+            return None
+        if len(spec) == 1:
+            ((k, v),) = spec.items()
+            op = _normalize_constraint_op(str(k))
+            if op is not None and _is_finite_number(v):
+                return (op, float(v))
+        return None
+    if isinstance(spec, str):
+        m = re.match(
+            r"^\s*(<=|>=|==|=|<|>|\u2264|\u2265|=<|=>)\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$",
+            spec,
+        )
+        if m:
+            op = _normalize_constraint_op(m.group(1))
+            val = float(m.group(2))
+            if op is not None and math.isfinite(val):
+                return (op, val)
+    return None
+
+
+def _validate_constraints_arg(raw: Any) -> tuple[dict[str, tuple[str, float]], list[str]]:
+    if raw is None:
+        return {}, []
     if not isinstance(raw, dict):
-        return {}
+        return {}, ["constraints must be a JSON object mapping metric names to bounds"]
     out: dict[str, tuple[str, float]] = {}
+    errors: list[str] = []
     for cid, spec in raw.items():
-        if isinstance(spec, (list, tuple)) and len(spec) == 2 and _is_finite_number(spec[1]):
-            out[str(cid)] = (str(spec[0]).strip(), float(spec[1]))
-        elif isinstance(spec, dict) and "op" in spec and _is_finite_number(spec.get("limit")):
-            out[str(cid)] = (str(spec["op"]).strip(), float(spec["limit"]))
-        elif isinstance(spec, str):
-            m = re.match(
-                r"^\s*(<=|>=|==|<|>)\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$",
-                spec,
-            )
-            if m:
-                out[str(cid)] = (m.group(1), float(m.group(2)))
-    return out
+        parsed = _parse_one_constraint_spec(spec)
+        if parsed is None:
+            errors.append(f"invalid constraint specification for {str(cid)!r}: {spec!r}")
+        else:
+            out[str(cid)] = parsed
+    return out, errors
+
+
+def _parse_constraints_arg(raw: Any) -> dict[str, tuple[str, float]]:
+    parsed, _ = _validate_constraints_arg(raw)
+    return parsed
 
 
 def _parse_rounding_arg(raw: Any) -> dict[str, int | float]:
@@ -879,19 +993,37 @@ def _parse_rounding_arg(raw: Any) -> dict[str, int | float]:
     return out
 
 
-def _parse_bounds_arg(raw: Any) -> dict[str, tuple[float, float]]:
+def _validate_bounds_arg(raw: Any) -> tuple[dict[str, tuple[float, float]], list[str]]:
+    if raw is None:
+        return {}, []
     if not isinstance(raw, dict):
-        return {}
+        return {}, ["bounds must be a JSON object mapping variable names to [lo, hi] pairs"]
     out: dict[str, tuple[float, float]] = {}
+    errors: list[str] = []
     for key, val in raw.items():
+        lo_hi: tuple[float, float] | None = None
         if (
             isinstance(val, (list, tuple))
             and len(val) == 2
             and _is_finite_number(val[0])
             and _is_finite_number(val[1])
         ):
-            out[str(key)] = (float(val[0]), float(val[1]))
-    return out
+            lo_hi = (float(val[0]), float(val[1]))
+        elif isinstance(val, dict):
+            for lk, hk in (("min", "max"), ("lo", "hi"), ("lower", "upper")):
+                if _is_finite_number(val.get(lk)) and _is_finite_number(val.get(hk)):
+                    lo_hi = (float(val[lk]), float(val[hk]))
+                    break
+        if lo_hi is None or lo_hi[0] > lo_hi[1]:
+            errors.append(f"invalid bounds for {str(key)!r}: {val!r}")
+        else:
+            out[str(key)] = lo_hi
+    return out, errors
+
+
+def _parse_bounds_arg(raw: Any) -> dict[str, tuple[float, float]]:
+    parsed, _ = _validate_bounds_arg(raw)
+    return parsed
 
 
 def _finalist_io_op(root, payload):
@@ -1051,9 +1183,23 @@ async def handle_finalist_tool(
     tiebreak_cost_key = str(merged.get("tiebreak_cost_key") or "capital_cost")
     tie_tol = float(merged["tie_tol"]) if _is_finite_number(merged.get("tie_tol")) else 1e-6
     uncertain = [str(x) for x in (merged.get("uncertain_quantities") or [])]
-    explicit_constraints = _parse_constraints_arg(merged.get("constraints"))
+    explicit_constraints, constraint_errors = _validate_constraints_arg(
+        merged.get("constraints")
+    )
     rounding = _parse_rounding_arg(merged.get("rounding"))
-    bounds = _parse_bounds_arg(merged.get("bounds"))
+    bounds, bound_errors = _validate_bounds_arg(merged.get("bounds"))
+    spec_errors = constraint_errors + bound_errors
+    if spec_errors:
+        return json.dumps(
+            {
+                "ok": False,
+                "winner": None,
+                "finalists": [],
+                "error": "; ".join(spec_errors),
+            },
+            ensure_ascii=False,
+            allow_nan=False,
+        )
     if "finalists" in args and "eval_script" not in args:
         eval_script = ""
     else:
@@ -1224,7 +1370,15 @@ async def handle_finalist_tool(
                     session,
                     state,
                     _finalist_io_op,
-                    ledger={"op": "write_state", "state": merged},
+                    ledger={
+                        "op": "write_state",
+                        "state": merged,
+                        "ckpt": (
+                            {"signature": sig_key, "payload": saved_ckpt}
+                            if saved_ckpt
+                            else None
+                        ),
+                    },
                 )
                 return json.dumps(
                     _json_safe(
@@ -1306,7 +1460,35 @@ async def handle_finalist_tool(
                             }
                         )
                         continue
-                valid_records.append({**rec, "_validated_metrics": extra_metrics})
+                raw_inp_cand = (
+                    rec["rounded_inputs"]
+                    if isinstance(rec.get("rounded_inputs"), dict)
+                    else (rec["inputs"] if isinstance(rec.get("inputs"), dict) else {})
+                )
+                clean_bound_inp = copy.deepcopy(raw_inp_cand)
+                for bk in bounds:
+                    if bk not in clean_bound_inp:
+                        if bk in extra_metrics:
+                            clean_bound_inp[bk] = extra_metrics[bk]
+                        elif _is_finite_number(rec.get(bk)):
+                            clean_bound_inp[bk] = float(rec[bk])
+                if bounds:
+                    missing_bks = sorted(bk for bk in bounds if bk not in clean_bound_inp)
+                    if missing_bks:
+                        rejected_candidates.append(
+                            {
+                                "id": cid,
+                                "reason": f"missing_bound_inputs:{','.join(missing_bks)}",
+                            }
+                        )
+                        continue
+                valid_records.append(
+                    {
+                        **rec,
+                        "_validated_metrics": extra_metrics,
+                        "_validated_inputs": clean_bound_inp,
+                    }
+                )
 
             problem = OptimizationProblem(
                 direction=direction,
@@ -1324,12 +1506,7 @@ async def handle_finalist_tool(
             indep_lookup: dict[str, dict[str, float]] = {}
             for rec in valid_records:
                 cid = str(rec["id"]).strip()
-                raw_inp = (
-                    rec["rounded_inputs"]
-                    if isinstance(rec.get("rounded_inputs"), dict)
-                    else (rec["inputs"] if isinstance(rec.get("inputs"), dict) else None)
-                )
-                clean_user_inp = copy.deepcopy(raw_inp) if raw_inp is not None else {}
+                clean_user_inp = copy.deepcopy(rec.get("_validated_inputs") or {})
                 inp = {**clean_user_inp, "_ple_cid": cid}
                 c_obj = float(rec["coarse_objective"])
                 r_obj = float(rec["recomputed_objective"])
@@ -1344,10 +1521,20 @@ async def handle_finalist_tool(
                     if explicit_constraints
                     else True
                 )
-                if explicit_constraints:
-                    is_feas = metric_ok and (rec.get("hard_feasible") is not False)
+                rounded_user_inp = round_design_inputs(clean_user_inp, rounding)
+                bound_ok = (
+                    check_bounds_feasibility(rounded_user_inp, bounds)[0]
+                    if bounds
+                    else True
+                )
+                if explicit_constraints or bounds:
+                    is_feas = (
+                        metric_ok
+                        and bound_ok
+                        and (rec.get("hard_feasible") is not False)
+                    )
                 else:
-                    is_feas = metric_ok and (rec.get("hard_feasible") is True)
+                    is_feas = metric_ok and bound_ok and (rec.get("hard_feasible") is True)
                 feas_flag = 1.0 if is_feas else 0.0
                 if cap is not None:
                     extra_metrics[tiebreak_cost_key] = cap
@@ -1385,6 +1572,13 @@ async def handle_finalist_tool(
                 return indep_lookup[k]
 
             n_cands = len(search_cands)
+            raw_formb_eb = args.get("eval_budget", merged.get("eval_budget"))
+            formb_budget = (
+                max(1, int(raw_formb_eb))
+                if isinstance(raw_formb_eb, (int, float))
+                and not isinstance(raw_formb_eb, bool)
+                else max(8, 4 * n_cands + 8)
+            )
             search_res = run_checkpointed_finalist_search(
                 problem,
                 search_cands,
@@ -1392,7 +1586,7 @@ async def handle_finalist_tool(
                 _mem_indep,
                 local_ckpt,
                 batch_size=max(1, n_cands),
-                eval_budget=max(8, 4 * n_cands + 8),
+                eval_budget=formb_budget,
                 refine_batch_size=0,
                 max_finalists=max(3, n_cands),
             )

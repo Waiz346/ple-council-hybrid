@@ -132,8 +132,12 @@ _PASS_FLIPFLOP_RE = re.compile(
 )
 _QUALIFIED_PASS_RE = re.compile(
     r"\b(?:conditional|contingent|provisional|partial|qualified|subject\s+to|pending|"
-    r"provided\s+that|assuming|unless|except|after\s+\w+ing|"
-    r"once\s+(?:fixed|corrected|updated|recomputed))\b",
+    r"provided(?:\s+that)?|assuming|unless|except|only\s+if|if\b|when\b|once\b|until\b|"
+    r"after\b|before\b|but\b|however\b|although\b|though\b|yet\b|"
+    r"must\b|need(?:s)?\s+to|should\b|require(?:s|d)?\b|"
+    r"fix(?:ed|ing)?\b|correct(?:ed|ing|ion)?\b|updat(?:e|ed|ing)\b|recomput(?:e|ed|ing)\b|"
+    r"chang(?:e|ed|ing)\b|revis(?:e|ed|ing)\b|resolv(?:e|ed|ing)\b|address(?:ed|ing)?\b|"
+    r"missing\b|omitted\b|violat(?:e|es|ed|ion|ions)\b|exceed(?:s|ed)?\b)\b",
     re.IGNORECASE,
 )
 _FAIL_WORD_RE = re.compile(
@@ -203,10 +207,10 @@ every hard constraint (G = 1) before optimizing objectives (O').
 - Intake first: read the entire instruction, inspect all project files, and check all available MCP apps (email, \
 documents, spreadsheets, CAD, tracking) before designing a solution.
 - Pin requirements and cross-file claims early: use ledger_upsert to record every hard constraint (with units, numeric \
-bounds, and source citations), every exact required deliverable container path, linked summary/objective quantities \
-(with authoritative source_path, zip_member, cell/key locator, unit, and destinations), and required written \
-compliance decisions. Update constraint statuses (pass/fail) with quantitative evidence as you verify them; pinned \
-entries survive context compaction.
+bounds, and source citations), every exact required deliverable container path (files or output directories), 3 to 10 \
+governing summary/objective quantities (with authoritative source_path, zip_member, cell/key locator, unit, and \
+destinations), and required written compliance decisions. Update constraint statuses (pass/fail) with quantitative \
+evidence as you verify them; pinned entries survive context compaction.
 - Document conflicts and disposition posture: resolve conflicting project documents using the contract's own order-of-\
 precedence clause first; formally issued changes (addenda, ASIs, change directives) supersede earlier contract \
 documents, while an RFI reply governs only when formally incorporated. Adopted codes set a legal minimum floor that \
@@ -221,7 +225,9 @@ the packaged deliverables on disk so zero numbers drift after edits.
 - Grader-extractable formats only: produce deliverables as .docx, .xlsx, .pptx, .pdf, .csv, .json, .py, .md, .txt, \
 .yaml, .html, .xml, .ifc, or .zip using code (python3 libraries in the container). Never produce .odt, .ods, or .odp. \
 When writing .xlsx formulas, populate cached values or recalculate via LibreOffice when available so value-only \
-readers do not see empty cells.
+readers do not see empty cells. For executable .py deliverables, import and run them on test/problem inputs to verify \
+interfaces, constraints, and runtime; for .ifc/CAD deliverables, verify spatial hierarchy, units, coordinates, and \
+zero clashes with python3.
 - Audit and snapshot: call audit_deliverables after writing deliverables to catch missing files, corrupt zips, Excel \
 formula errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!), invalid PDF/IFC/JSON/Python syntax, or banned formats. \
 Once feasible deliverables pass audit_deliverables, call snapshot_incumbent before optimization or major edits so \
@@ -474,11 +480,26 @@ def parse_verifier_verdict_status(text: str) -> str:
   if not lines:
     return "indeterminate"
 
+  def _pass_tail_indicates_failure(segment: str) -> str:
+    if _AMBIGUOUS_TAIL_RE.search(segment) or _PASS_FLIPFLOP_RE.search(segment):
+      return "INDETERMINATE"
+    if _QUALIFIED_PASS_RE.search(segment):
+      return "FAIL"
+    for fm in _FAIL_WORD_RE.finditer(segment):
+      if not _NEGATED_FAIL_PREFIX_RE.search(segment[: fm.start()]):
+        return "FAIL"
+    for pm in _PASS_WORD_RE.finditer(segment):
+      if _NEGATED_PASS_PREFIX_RE.search(segment[: pm.start()]):
+        return "FAIL"
+    return "PASS"
+
   found_verdicts: list[str] = []
-  for ln in lines:
+  last_verdict_idx = -1
+  for idx, ln in enumerate(lines):
     match = VERDICT_LINE_RE.match(ln)
     if not match:
       continue
+    last_verdict_idx = idx
     rhs = match.group(1).strip()
     token_match = _VERDICT_TOKEN_RE.match(rhs)
     if not token_match:
@@ -489,15 +510,10 @@ def parse_verifier_verdict_status(text: str) -> str:
       if _AMBIGUOUS_TAIL_RE.search(tail):
         return "indeterminate"
       if token == "PASS":
-        if _PASS_FLIPFLOP_RE.search(tail):
+        outcome = _pass_tail_indicates_failure(tail)
+        if outcome == "INDETERMINATE":
           return "indeterminate"
-        if _QUALIFIED_PASS_RE.search(tail):
-          token = "FAIL"
-        else:
-          for fm in _FAIL_WORD_RE.finditer(tail):
-            if not _NEGATED_FAIL_PREFIX_RE.search(tail[: fm.start()]):
-              token = "FAIL"
-              break
+        token = outcome
       else:
         for pm in _PASS_WORD_RE.finditer(tail):
           if not _NEGATED_PASS_PREFIX_RE.search(tail[: pm.start()]):
@@ -508,7 +524,17 @@ def parse_verifier_verdict_status(text: str) -> str:
     unique = set(found_verdicts)
     if len(unique) != 1:
       return "indeterminate"
-    return "pass" if next(iter(unique)) == "PASS" else "fail"
+    final_tok = next(iter(unique))
+    if final_tok == "PASS" and last_verdict_idx >= 0:
+      trailing = "\n".join(
+          ln.strip() for ln in lines[last_verdict_idx + 1 :] if ln.strip()
+      )
+      if trailing:
+        post_outcome = _pass_tail_indicates_failure(trailing)
+        if post_outcome == "INDETERMINATE":
+          return "indeterminate"
+        final_tok = post_outcome
+    return "pass" if final_tok == "PASS" else "fail"
 
   bare = "\n".join(lines).strip().strip("*_`#- \t").upper()
   if bare == "PASS":
@@ -2126,18 +2152,76 @@ def _build_repair_prompt(
 
 
 def _qualify_unresolved_claims(summary: str, claims: dict[str, Any]) -> str:
-  """Qualifies unresolved claim discrepancies when time/rounds are exhausted."""
+  """Synchronizes stale leading claims and appends reconciliation notes when rounds end."""
   issues = claims.get("issues") or []
   if not issues:
     return summary
+
+  rewrites = claims.get("final_message_rewrites") or []
+  body_lines = summary.rstrip().splitlines()
+  prepended_claims: list[str] = []
+
+  for rw in rewrites:
+    ent = str(rw.get("entity") or "").strip()
+    field_name = str(rw.get("field") or rw.get("id") or "value").strip()
+    labels = [str(x).strip() for x in (rw.get("labels") or [field_name]) if str(x).strip()]
+    ver_num = str(rw.get("verified_formatted") or "").strip()
+    unit = str(rw.get("unit") or "").strip()
+    if not ver_num:
+      continue
+    unit_disp = "%" if unit == "%" else (f" {unit}" if unit else "")
+    replaced_any = False
+    if rw.get("kind") == "stale":
+      stale_raws = [str(s) for s in (rw.get("stale_raws") or []) if str(s)]
+      for lidx, line in enumerate(body_lines):
+        if (
+            ent
+            and not re.search(rf"\b{re.escape(ent)}\b", line, re.IGNORECASE)
+            and any(
+                other_ent
+                and re.search(rf"\b{re.escape(other_ent)}\b", line, re.IGNORECASE)
+                for other_ent in {
+                    str(o.get("entity") or "").strip()
+                    for o in rewrites
+                    if str(o.get("entity") or "").strip().lower() != ent.lower()
+                }
+            )
+        ):
+          continue
+        if not any(
+            re.search(rf"(?i)(?:`|\b){re.escape(lbl)}(?:`|\b)", line)
+            or engineering_guard._norm_ident(lbl) in engineering_guard._norm_ident(line)
+            for lbl in labels
+        ):
+          continue
+        new_line = line
+        for sraw in stale_raws:
+          pat = re.compile(rf"(?<![\d.]){re.escape(sraw)}(?![\d.])")
+          if pat.search(new_line):
+            new_line = pat.sub(ver_num, new_line)
+            replaced_any = True
+        body_lines[lidx] = new_line
+    if not replaced_any:
+      prefix = f"[{ent}] " if ent else ""
+      prepended_claims.append(f"{prefix}{field_name}: {ver_num}{unit_disp}")
+
+  rewritten_body = "\n".join(body_lines).rstrip()
+  if prepended_claims:
+    header_line = "Verified deliverable values: " + "; ".join(
+        dict.fromkeys(prepended_claims)
+    )
+    rewritten_body = (
+        f"{header_line}\n\n{rewritten_body}" if rewritten_body else header_line
+    )
+
   table = engineering_guard.render_verified_quantities_table(claims)
   lines = [
-      summary.rstrip(),
+      rewritten_body,
       "",
       "### Verified File Reconciliation Note",
       (
           "The packaged deliverable files remain authoritative where summary text"
-          " could not be re-synchronized before timeout:"
+          " was synchronized after final verification:"
       ),
   ]
   for item in issues[:5]:
@@ -2231,6 +2315,7 @@ async def _prepare_pre_repair_bundle(
     *,
     claims_unresolved: int = 0,
     log_snapshot: bool = True,
+    allow_summary_pairing: bool = True,
 ) -> dict[str, Any]:
   """Snapshots valid deliverables and binds `summary` only to matching SHA-256 digests."""
   existing = guard_state.incumbent_bundle
@@ -2244,9 +2329,9 @@ async def _prepare_pre_repair_bundle(
     if not target_paths and not guard_state.has_snapshot:
       return engineering_guard.capture_state_bundle(
           guard_state,
-          summary,
-          summary_verified=True,
-          claims_ok=claims_ok,
+          summary if allow_summary_pairing else "",
+          summary_verified=allow_summary_pairing,
+          claims_ok=claims_ok if allow_summary_pairing else False,
           claims_unresolved=claims_unresolved,
       )
     if target_paths:
@@ -2274,11 +2359,13 @@ async def _prepare_pre_repair_bundle(
       same_as_existing_backup = guard_state.has_snapshot and digests_verified
       if has_any_digests:
         can_pair_summary = (
-            bool(snap.get("ok")) or same_as_existing_backup
-        ) and digests_verified
+            allow_summary_pairing
+            and (bool(snap.get("ok")) or same_as_existing_backup)
+            and digests_verified
+        )
       else:
         # Unit-test mocks without byte files/digests
-        can_pair_summary = bool(snap.get("ok"))
+        can_pair_summary = allow_summary_pairing and bool(snap.get("ok"))
       if can_pair_summary:
         return engineering_guard.capture_state_bundle(
             guard_state,
@@ -2286,6 +2373,12 @@ async def _prepare_pre_repair_bundle(
             summary_verified=True,
             claims_ok=claims_ok,
             claims_unresolved=claims_unresolved,
+        )
+      if not allow_summary_pairing and (
+          bool(snap.get("ok")) or same_as_existing_backup
+      ):
+        return engineering_guard.capture_state_bundle(
+            guard_state, "", summary_verified=False, claims_ok=False
         )
 
   if guard_state.incumbent_bundle is not None:
@@ -2779,8 +2872,44 @@ async def solve(session: taskbridge.Session) -> str:
       verdict_text = ""
       verdict_status = "indeterminate"
 
+    late_changed = False
+    post_target_paths = _effective_target_paths(session, worker, guard_state)
+    if post_target_paths or target_paths:
+      pre_digests = dict(audit.get("digests") or {})
+      post_audit = (
+          await engineering_guard.audit_deliverables_direct(
+              session, guard_state
+          )
+          if _use_default_deliverables(guard_state, post_target_paths)
+          else await engineering_guard.audit_deliverables_direct(
+              session, guard_state, post_target_paths
+          )
+      )
+      post_digests = dict(post_audit.get("digests") or {})
+      post_audit_ok = bool(post_audit.get("ok", True))
+      if (
+          post_target_paths != target_paths
+          or (bool(pre_digests or post_digests) and post_digests != pre_digests)
+          or post_audit_ok != audit_ok
+      ):
+        late_changed = True
+        target_paths = post_target_paths
+        audit = post_audit
+        audit_ok = post_audit_ok
+        if guard_state.quantities or guard_state.decisions:
+          claims = await engineering_guard.reconcile_claims(
+              session, guard_state, summary, max_issues=5
+          )
+          claims_ok = bool(claims.get("ok", True))
+          claims_unres = int((claims.get("counts") or {}).get("unresolved", 0))
+        await session.log(
+            f"[verify round {round_idx}] deliverable change detected during"
+            f" verification (audit_ok={audit_ok}, claims_ok={claims_ok})"
+        )
+
     if (
-        verdict_status == "pass"
+        not late_changed
+        and verdict_status == "pass"
         and (not target_paths or audit_ok)
         and claims_ok
     ):
@@ -2788,7 +2917,8 @@ async def solve(session: taskbridge.Session) -> str:
       break
 
     if (
-        verdict_status == "indeterminate"
+        not late_changed
+        and verdict_status == "indeterminate"
         and (not target_paths or audit_ok)
         and claims_ok
     ):
@@ -2800,7 +2930,7 @@ async def solve(session: taskbridge.Session) -> str:
 
     await session.log(
         f"[verify round {round_idx}] VERDICT: {verdict_status.upper()}"
-        f" (audit_ok={audit_ok}, claims_ok={claims_ok})"
+        f" (audit_ok={audit_ok}, claims_ok={claims_ok}, late_changed={late_changed})"
     )
 
     pre_repair_bundle = await _prepare_pre_repair_bundle(
@@ -2812,6 +2942,7 @@ async def solve(session: taskbridge.Session) -> str:
         summary,
         claims_unresolved=claims_unres,
         log_snapshot=True,
+        allow_summary_pairing=not late_changed,
     )
 
     left = session.time_left()
@@ -2830,15 +2961,40 @@ async def solve(session: taskbridge.Session) -> str:
             f"verify round {round_idx} low-time",
         )
         break
+      if late_changed and target_paths:
+        summary = await engineering_guard.rebuild_unverified_summary_from_disk(
+            session,
+            guard_state,
+            [
+                (
+                    "deliverables modified on disk during verification without"
+                    " remaining time for re-verification"
+                )
+            ],
+        )
+        session.final_message = summary
+        break
       if not claims_ok:
         summary = _qualify_unresolved_claims(summary, claims)
         session.final_message = summary
       break
 
+    verdict_for_repair = verdict_text if verdict_status == "fail" else ""
+    if late_changed:
+      late_note = (
+          "Deliverable files changed on disk during verification; inspect the"
+          " current files on disk, verify every requirement, and reply with an"
+          " updated final summary matching the packaged files."
+      )
+      verdict_for_repair = (
+          f"{late_note}\n\n{verdict_for_repair}"
+          if verdict_for_repair
+          else late_note
+      )
     repair_prompt = _build_repair_prompt(
         audit,
         claims,
-        verdict_text if verdict_status == "fail" else "",
+        verdict_for_repair,
         round_idx,
     )
     guard_state.in_repair = True
