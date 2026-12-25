@@ -1,47 +1,66 @@
 # ple-council-hybrid
 
-Agent harness for Physical-Engineering's Last Exam (PLE), implementing the `OPT-A-LEAN-HYBRID` architecture on top of the `ple/sample_submissions/custom-openai` transport.
+Agent harness for Physical-Engineering's Last Exam (PLE), built on the PLE serve protocol v1 WebSocket bridge (`taskbridge.py`) with executable physical-invariant checks, multimodal drawing reading, cross-file claim reconciliation, SHA-256 paired rollback, unified failure-aware finalization, and optional pre-request cost reservation.
 
 ## Architecture
 
-- `serve.py`: WebSocket server built on `taskbridge.py` and `openai.AsyncOpenAI`. Supports SSE streaming Chat Completions, automatic `/v1/responses` fallback, adaptive `max_tokens` / `reasoning_effort` / output-limit recovery on HTTP 400, Claude `cache_control: ephemeral` breakpoints, Gemini `extra_content` thought-signature preservation, and tiered MCP tool routing (direct functions up to 40,000 JSON characters and 128 total tools; `mcp_find` and `mcp_call` catalog mode for larger World MCP environments).
-- `engineering_guard.py`: Python 3.12 standard-library module providing a persistent constraint ledger (`ledger_upsert`), deterministic deliverable validators (`audit_deliverables` for ZIP, XLSX formula error tokens, DOCX, PPTX, PDF, IFC, Python AST, JSON, CSV, and banned OpenDocument extensions), space-bounded incumbent backup and restore (`snapshot_incumbent` and `restore_incumbent`), and MCP mutability classification (`read_only`, `mutating`, `irreversible`).
+- `serve.py`: Async WebSocket harness server built on `taskbridge.py` and `openai.AsyncOpenAI`. Supports SSE streaming Chat Completions with `/v1/responses` fallback, adaptive HTTP 400 parameter and vision fallback, Claude `cache_control: ephemeral` breakpoints, Gemini `extra_content` thought-signature preservation, zero-token initial workspace reconnaissance, multimodal `read_file` (`image/png`, `image/jpeg`, `image/webp`, `image/gif` inline content parts with `MAX_ACTIVE_IMAGES = 6` eviction), optional `CostBudgetTracker` stateful pre-dispatch USD reservations, and tiered MCP tool routing (`40,000` schema characters or `128` tools threshold switching to `mcp_find` and `mcp_call`).
+- `engineering_guard.py`: Pure Python 3.12 standard-library verification and state-safety engine providing:
+  - `ledger_upsert`: Persistent hard-constraint, cell-linked quantity, and compliance-decision ledger retained across `400,000`-token context compaction.
+  - `audit_deliverables`: Deterministic format, schema, and formula-cache inspection across loose files, recursive `.zip` archives, and directory deliverables (`.xlsx` formula error tokens and empty caches, `.docx`, `.pptx`, `.pdf`, `.ifc`, `.py` AST, strict RFC 8259 `.json`/`.jsonl`/`.ndjson`, `.xml`/`.svg`, `.toml`, `.csv`, and banned OpenDocument extensions).
+  - `run_engineering_checks`: Container-executed stdlib invariant checker supporting six domain-general engineering checks (`network_2d_connectivity`, `polyline_polygon_exclusion` with open-interval interior crossing and boundary-tangent control, `solid_3d_clash_and_joints` requiring positive cross-section dimensions and detecting cross- and same-service joint overlap, `point_to_network_reach_coverage`, `schedule_and_envelope_agreement` rejecting empty or incomplete rows, and `equipment_inventory_reconciliation`) plus custom `python_code` or `script_path` execution requiring structured check IDs, boolean pass flags, finite numeric actual and limit fields, and deliverable file-read provenance. Uses AST helper pruning and staged `/tmp` execution bundles so remote commands stay under `6,500` characters across large segment counts.
+  - `reconcile_claims`: Cross-checks numeric quantities and compliance decisions quoted in memos and `final_message` against packaged `.xlsx`, `.json`, and `.csv` sources across Structural, Civil, Electrical, and Mechanical unit aliases.
+  - `snapshot_incumbent` and `restore_incumbent`: Atomic space-bounded (`250 MiB` minimum free space, `100 MiB` cap) backup and restore in `/tmp/ple_work_<session>` paired by SHA-256 deliverable digests with locked check registrations, summary text, and ledger state.
+- `finalist_search.py`: Opt-in (`ENABLE_FINALIST_CHECK = "0"` default) checkpointed finalist evaluator that re-evaluates rounded deliverable inputs via independent calculation hooks and resumes cleanly across container timeouts.
 - `taskbridge.py`: PLE serve protocol v1 WebSocket client and MCP Streamable HTTP helper.
-- `submission.yaml`: Competition entry manifest defaulting to `google-cloud/gemini-4-neon`, switchable in one line to `google-cloud/claude-opus-5-5` (set `REASONING_EFFORT: "max"`) or `google-cloud/gemini-4-carbon`.
+- `submission.yaml`: Competition entry manifest targeting `google-cloud/gemini-4-hydrogen` for Stage 2 evaluation, switchable in one line to `google-cloud/gemini-4-neon`, `google-cloud/gemini-3.8-flash`, or `google-cloud/claude-opus-5-5` (set `REASONING_EFFORT: "max"`).
 
 ## Runtime safeguards
 
-1. Hard-constraint focus: the system prompt targets PLE's `s = 0.4 * p + 0.6 * G * O'` scoring rule by requiring Python-backed numerical calculations, pinned hard constraints in the ledger, verified feasibility (`G = 1`) before optimization (`O'`), and grader-extractable Office, PDF, IFC, ZIP, or plain-text deliverables.
-2. Read-only parallel tool batching: contiguous read-only tool calls (`read_file`, `mcp_find`, `audit_deliverables`, and `read_only` MCP tools) run concurrently under `asyncio.Semaphore(6)`. All mutating tools (`bash`, `write_file`, `edit_file`, `ledger_upsert`, `snapshot_incumbent`, and mutating or irreversible MCP tools) run sequentially in emission order.
-3. Ledger-pinned compaction: when long conversations are summarized, the formatted constraint ledger (`render_ledger_anchor`) is appended to the summary message so numeric bounds, units, and deliverable paths remain in context.
-4. Irreversible MCP tracking: MCP calls classified as `irreversible` (such as sending emails or closing cases) are recorded in `GuardState.irreversible_mcp_calls` and logged.
-5. Fresh-context Blind Verifier and rollback repair loop: after the primary worker finishes non-trivial tasks, a read-only verifier reviews the raw task instruction, source files, deterministic audit output, and deliverables on disk for up to `MAX_VERIFY_ROUNDS` (default `2`). Before repairs, verified deliverables are snapshotted; if a repair breaks deterministic deliverable checks, the harness restores the incumbent snapshot. Trivial single-file smoke or MCP tasks bypass the verification loop automatically.
+1. Hard-feasibility priority: addresses PLE's paper-score feasibility gate (`s = 0.4 * p + 0.6 * G * O'`) and task-specific spatial or clash gates by auditing actual declared deliverables on disk at the `50%` worker turn checkpoint, enforcing explicit natural-language plus machine-field engineering determinations, and prioritizing physical feasibility before objective refinement.
+2. Read-only parallel tool batching: contiguous read-only calls (`read_file`, `mcp_find`, `audit_deliverables`, and `read_only` MCP tools) execute concurrently under `asyncio.Semaphore(6)` while preserving deterministic image attachment order; tools that mutate container files or `GuardState` (`bash`, `write_file`, `edit_file`, `ledger_upsert`, `snapshot_incumbent`, `run_engineering_checks`, `finalist_checkpoint`, and mutating or irreversible MCP tools) run sequentially in emission order.
+3. Evidence-locked Blind Verifier: runs in a fresh context (`VERIFY_MAX_TURNS = 32`) with zero-token workspace recon and `run_engineering_checks`. Shell inspection (`bash`) never satisfies verification, non-zero Python or pytest assertions record hard verifier failures even after earlier passing commands, prior registered checks are locked against `replace=True` or check-ID overwrites, static literal inputs invalidate per item when deliverable SHA-256 digests change, and turn-truncated `PASS` outputs downgrade unless measured checks pass on current digests.
+4. SHA-256 paired repair, by-ID re-verification, and unified exit gate: stages candidate repairs without overwriting `session.final_message`, re-executes `audit_deliverables`, all locked engineering checks (`$0` LLM cost), failed verifier assertions, and `reconcile_claims`, rolls back repairs that corrupt syntax, increase failure count, or break previously passing check IDs, and strips contradictory success claims across every exit path (normal, low-time, timeout, budget stop, interrupted repair, or partial fix) whenever any hard failure remains.
+5. Optional stateful pre-dispatch budget reservation: when `MAX_TASK_COST_USD` is set to a positive value (for example via local runner injection into an evaluation clone), `CostBudgetTracker` holds an active reservation for worst-case call cost (including tool schemas and active images) plus verifier holdback before SSE dispatch and halts on budget exhaustion, SSE server error events, mid-stream connection drops, or missing usage telemetry (`STRICT_COST_USAGE = "1"`). Unmodified `submission.yaml` leaves `MAX_TASK_COST_USD` unset for Stage 2 evaluation.
+
+## Artifacts and branch provenance
+
+- `artifacts/` preserves the single historical public dev export (`1/29` dev tasks: `heat-rejection-life-cycle-cost`, official reward `0.678571`, produced by `google-cloud/gemini-4-hydrogen` on commit `c96658a`).
+- Branch `verified-0.679-hydrogen` (`3ed0826`) is the frozen code-matching reference for that `c96658a` artifact export (`0.678571 / 29 = 0.023399` across all `29` dev tasks if evaluated unchanged), and branch `v4-astra-fixes` (`7efc83f`) preserves the frozen V4 baseline used by the three `--no-export` Gemini 3.8 Flash diagnostic trials (`950bcca`).
+- Branch `v5-final-offline` contains the offline-verified V5 development candidate (`$0.00` remaining cloud budget; V5 live task scores and cloud costs are unmeasured, and no V5 artifacts have been manufactured or relabeled in `artifacts/`).
 
 ## Configuration
 
-Optional environment variables in `submission.yaml`:
+Environment variables in `submission.yaml` (plus optional local runner caps):
 
-| Variable | Default | Purpose |
+| Variable | Default in `submission.yaml` | Purpose |
 |---|---|---|
-| `REASONING_EFFORT` | `"high"` (`"max"` for Claude/GLM if unset) | Reasoning level requested from the model |
+| `REASONING_EFFORT` | `"high"` | Reasoning level requested from the model (`"max"` recommended for Claude) |
 | `MAX_OUTPUT_TOKENS` | `"32000"` | Upper bound on per-turn output tokens |
-| `COMPACT_AT_TOKENS` | `"180000"` | Prompt token threshold that triggers context compaction |
-| `MAX_VERIFY_ROUNDS` | `"2"` | Maximum Blind Verifier and repair rounds (`"0"` disables verification) |
+| `COMPACT_AT_TOKENS` | `"400000"` | Vision- and tool-schema-aware prompt token threshold triggering ledger-pinned compaction |
+| `WORKER_MAX_TURNS` | `"140"` | Maximum primary worker turns (`50%` on-disk deliverable checkpoint, `85%` wrap-up notice) |
+| `VERIFY_MAX_TURNS` | `"32"` | Maximum Blind Verifier turns per verification round |
+| `MAX_VERIFY_ROUNDS` | `"1"` | Maximum Blind Verifier and staged repair rounds (`"0"` disables verification) |
+| `ENABLE_FINALIST_CHECK` | `"0"` | Enables `finalist_checkpoint` rounded-input search tool when `"1"` |
+| `MAX_TASK_COST_USD` | unset (`"0"` = unlimited) | Optional hard per-task USD spend cap enforced pre-dispatch |
 
 ## Verification
 
-Validate `submission.yaml` and syntax:
+Validate syntax, Ruff checks, offline unit/regression tests, and WebSocket protocol + cancellation suites from the workspace root:
 
 ```bash
-python -m py_compile serve.py engineering_guard.py
-python -c "import sys; sys.path.insert(0, '../ple'); from kit import spec; print(spec.load('.'))"
+python -m py_compile my-harness/serve.py my-harness/engineering_guard.py my-harness/finalist_search.py
+ruff check my-harness/serve.py my-harness/engineering_guard.py my-harness/finalist_search.py
+pytest tests -q
+python tests/mock_evaluator.py --harness my-harness --mock-llm --suite full
+python tests/mock_evaluator.py --harness my-harness --mock-llm --suite cancel
 ```
 
-Run the PLE submission kit check and dev-set evaluation from the `ple/` repository root (inside WSL 2 on Windows):
+Run the official PLE submission kit check inside WSL 2 / Linux from the `ple/` directory:
 
 ```bash
-uv run python -m kit check ../my-harness
-uv run python eval/run.py ../my-harness --env-file local.env
+uv run python -m kit check --cancel-test ../my-harness
+uv run python -m kit artifacts ../my-harness
 ```
 
 ## License

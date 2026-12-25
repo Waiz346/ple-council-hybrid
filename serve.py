@@ -36,10 +36,14 @@ Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models),
 from __future__ import annotations
 
 import asyncio
+import base64
+import copy
 import json
+import math
 import os
 import posixpath
 import re
+import struct
 import sys
 import types
 from typing import Any
@@ -68,13 +72,20 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "180000"))
+WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "140"))
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 VERIFY_MIN_TURNS = int(os.environ.get("VERIFY_MIN_TURNS", "2"))
-VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "24"))
+VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "32"))
 REPAIR_MAX_TURNS = int(os.environ.get("REPAIR_MAX_TURNS", "40"))
+REQUIRE_VERIFIER_EXEC = os.environ.get(
+    "REQUIRE_VERIFIER_EXEC", "1"
+).strip().lower() in ("1", "true", "yes", "on")
 ENABLE_FINALIST_CHECK = os.environ.get(
     "ENABLE_FINALIST_CHECK", "0"
 ).strip().lower() in ("1", "true", "yes", "on")
+MAX_IMAGE_BYTES = int(os.environ.get("MAX_IMAGE_BYTES", str(5 * 1024 * 1024)))
+MAX_IMAGES_PER_TURN = 4
+MAX_ACTIVE_IMAGES = 6
 READ_ONLY_CONCURRENCY = 6
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
@@ -193,8 +204,9 @@ client = openai.AsyncOpenAI(
 )
 
 SYSTEM = """You are a senior physical-engineering specialist working inside an isolated Linux container with no internet \
-access. Your tools act inside the container: bash (starts in {workdir}), read_file, write_file, edit_file, plus \
-engineering guard tools (ledger_upsert, audit_deliverables, snapshot_incumbent).{mcp}
+access. Your tools act inside the container: bash (starts in {workdir}), read_file (supports text and visual PNG/JPEG/\
+WebP/GIF engineering drawings), write_file, edit_file, plus engineering guard tools (ledger_upsert, \
+audit_deliverables, snapshot_incumbent, run_engineering_checks).{mcp}
 
 Fast-path rule:
 - If the instruction explicitly says "Do not create any other files" or asks for a trivial single-file or single-MCP \
@@ -204,8 +216,13 @@ Engineering discipline for full tasks:
 - Hard-constraint cliff: constrained design tasks score s = 0.4 * p + 0.6 * G * O'. Violating ANY hard constraint \
 (safety, code limit, geometry clash, required path/format) sets G = 0 and caps the score at 0.4. Satisfy and verify \
 every hard constraint (G = 1) before optimizing objectives (O').
-- Intake first: read the entire instruction, inspect all project files, and check all available MCP apps (email, \
-documents, spreadsheets, CAD, tracking) before designing a solution.
+- Intake and drawing reconciliation first: read the entire instruction, inspect all project files, read any visual \
+engineering sheets (.png, .jpg, .webp) directly with read_file instead of pixel-scraping in bash, and check all \
+available MCP apps before designing a solution. When drawings and schedules exist, explicitly reconcile and pin the \
+coordinate origin/axes, room bounds, and exact equipment counts and dimensions by category (all cooling units, PDUs, \
+rack widths, risers, tie-in points) across floor plans and schedules before routing or modeling.
+- Early working draft: produce a complete baseline deliverable on disk within the first half of your step budget, run \
+audit_deliverables and run_engineering_checks on it, and snapshot_incumbent before optimizing or refining.
 - Pin requirements and cross-file claims early: use ledger_upsert to record every hard constraint (with units, numeric \
 bounds, and source citations), every exact required deliverable container path (files or output directories), 3 to 10 \
 governing summary/objective quantities (with authoritative source_path, zip_member, cell/key locator, unit, and \
@@ -219,19 +236,22 @@ governing rule and open issue. For required engineering determinations and dispo
 language term, verified value with units, governing threshold, and explicit decision/action in the target document \
 (plus any requested machine field); separate verified, assumed, and missing evidence and state the condition for \
 release rather than approving on assumptions.
-- Never do mental math: run python3 via bash for all numerical calculations, unit conversions, geometry/clash checks, \
-and direct cross-checks. Preserve full precision until final comparisons and copy final summary tables directly from \
-the packaged deliverables on disk so zero numbers drift after edits.
+- Never do mental math, and verify geometry/schedules directly: run python3 via bash and run_engineering_checks \
+for all numerical calculations, unit conversions, 2D network connectivity, polygon exclusion/keep-out crossings, 3D \
+solid box intersections (including same-service branch-into-trunk-centerline joint overlaps, not just network \
+connectivity), consumer reach coverage across every row and mandatory unit, and multi-scenario schedule/governing-\
+envelope agreement. Preserve full precision until final comparisons and copy final summary tables directly from the \
+packaged deliverables on disk so zero numbers drift after edits.
 - Grader-extractable formats only: produce deliverables as .docx, .xlsx, .pptx, .pdf, .csv, .json, .py, .md, .txt, \
 .yaml, .html, .xml, .ifc, or .zip using code (python3 libraries in the container). Never produce .odt, .ods, or .odp. \
 When writing .xlsx formulas, populate cached values or recalculate via LibreOffice when available so value-only \
 readers do not see empty cells. For executable .py deliverables, import and run them on test/problem inputs to verify \
 interfaces, constraints, and runtime; for .ifc/CAD deliverables, verify spatial hierarchy, units, coordinates, and \
-zero clashes with python3.
-- Audit and snapshot: call audit_deliverables after writing deliverables to catch missing files, corrupt zips, Excel \
-formula errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!), invalid PDF/IFC/JSON/Python syntax, or banned formats. \
-Once feasible deliverables pass audit_deliverables, call snapshot_incumbent before optimization or major edits so \
-verified files can be restored on regression.
+zero clashes with python3 and run_engineering_checks.
+- Audit and snapshot: call audit_deliverables and run_engineering_checks after writing deliverables to catch missing \
+files, corrupt zips, Excel formula errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!), invalid PDF/IFC/JSON/Python \
+syntax, banned formats, or hard-constraint violations. Once feasible deliverables pass both checks, call \
+snapshot_incumbent before optimization or major edits so verified files can be restored on regression.
 - Gate irreversible MCP actions: do not invoke irreversible MCP actions (send_email, reply, submit, close_case, \
 delete, approve, publish, finalize) until calculations and deliverables are verified.
 - Stop any background processes you started before finishing. You have about {minutes} minutes in total; remaining \
@@ -244,21 +264,26 @@ your deliverable files."""
 VERIFIER_SYSTEM = """You are an independent engineering reviewer (Blind Verifier) auditing completed deliverables \
 inside a Linux container whose working directory is {workdir}. Do not create or change any file.
 
-Your tools are strictly read-only (read_file, bash for read-only inspection and Python recalculation, \
-audit_deliverables, and read-only MCP tools).{mcp}
+Your tools are strictly read-only (read_file with visual PNG/JPEG/WebP drawing support, bash for read-only inspection \
+and Python recalculation, audit_deliverables, run_engineering_checks, and read-only MCP tools).{mcp}
 
 Audit protocol:
-1. Read the raw task instruction carefully. Do not blindly trust the constraint ledger or the worker's summary; check \
-for omitted hard constraints, unit errors, missing deliverables, wrong container paths, or unperformed MCP actions.
-2. Inspect actual source files and every deliverable on disk. Recompute critical numerical results, thin-margin hard \
-constraints, safety factors, code checks, or file integrity with read-only python3 commands via bash whenever needed. \
-Confirm that every number quoted in memos, schedules, and the worker's summary matches its authoritative source cell \
-or file, and that required determinations state the term, value/units, threshold, and decision in ordinary language.
-3. Verify that all deterministic audit checks pass (no corrupt archives, no Excel formula error tokens, valid PDF/IFC/\
-JSON/Python, no .odt/.ods/.odp files) and that every hard constraint (G = 1) is satisfied.
+1. Read the raw task instruction and inspect source drawings/files directly. Do not trust the worker's summary, \
+constraint ledger, or the worker's own generator/checker scripts (a flawed assumption in the worker's script will \
+make its own self-check report a false pass).
+2. Execute independent numerical and geometric checks via run_engineering_checks (or read-only python3 in bash) \
+directly against the raw problem inputs and final deliverable bytes on disk:
+   - Verify 2D road/utility network connectivity gaps and keep-out/berm/footprint polygon crossings.
+   - Verify 3D solid prism clashes (including same-service branch-to-trunk centerline overlaps at joints) and \
+     reach/coverage across every row and mandatory equipment unit.
+   - Reconcile scheduled equipment counts, dimensions, and coordinate origin/axes against source drawings.
+   - Across multi-scenario calculations, check every scenario's schedule/reaction/chord agreement and true governing \
+     envelope, plus thin-margin hard constraints and ordinary-language compliance determinations.
+3. Confirm that all deterministic audit checks pass and every hard constraint (G = 1) is independently verified. \
+Never emit VERDICT: PASS without executing at least one independent numerical/geometric verification check.
 4. End your response with a final line containing exactly:
    VERDICT: PASS
-   if every hard constraint and deliverable requirement is met, OR:
+   if every hard constraint and deliverable requirement is independently verified, OR:
    VERDICT: FAIL
    followed by a concise numbered list of concrete, actionable defects (exact file paths, constraint IDs, and expected \
 vs. actual values)."""
@@ -324,7 +349,7 @@ TOOLS = [
     ),
     tool(
         "read_file",
-        "Read a text file from the task container.",
+        "Read a text file or visual drawing image (.png, .jpg, .webp, .gif) from the task container.",
         ["path"],
         path={"type": "string"},
     ),
@@ -664,6 +689,71 @@ def drop_thinking(
   return message
 
 
+def _detect_image_info(path: str, data: bytes) -> tuple[str, int, int] | None:
+  """Detects PNG, JPEG, GIF, or WebP magic bytes and parses pixel dimensions."""
+  if data.startswith(b"\x89PNG\r\n\x1a\n"):
+    w, h = (
+        struct.unpack(">II", data[16:24])
+        if len(data) >= 24 and data[12:16] == b"IHDR"
+        else (0, 0)
+    )
+    return ("image/png", w, h)
+  if data.startswith(b"\xff\xd8\xff"):
+    idx, n = 2, min(len(data), 262144)
+    w = h = 0
+    while idx + 9 < n:
+      if data[idx] != 0xFF:
+        idx += 1
+        continue
+      marker = data[idx + 1]
+      if marker == 0xFF:
+        idx += 1
+        continue
+      if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+        h, w = struct.unpack(">HH", data[idx + 5 : idx + 9])
+        break
+      if marker in (0xD8, 0xD9) or idx + 4 > n:
+        break
+      seg_len = struct.unpack(">H", data[idx + 2 : idx + 4])[0]
+      idx += 2 + max(2, seg_len)
+    return ("image/jpeg", w, h)
+  if data.startswith((b"GIF87a", b"GIF89a")):
+    w, h = struct.unpack("<HH", data[6:10]) if len(data) >= 10 else (0, 0)
+    return ("image/gif", w, h)
+  if len(data) >= 16 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    chunk = data[12:16]
+    w = h = 0
+    if chunk == b"VP8 " and len(data) >= 30:
+      raw_w, raw_h = struct.unpack("<HH", data[26:30])
+      w, h = raw_w & 0x3FFF, raw_h & 0x3FFF
+    elif chunk == b"VP8L" and len(data) >= 25:
+      bits = struct.unpack("<I", data[21:25])[0]
+      w, h = (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    elif chunk == b"VP8X" and len(data) >= 30:
+      w = int.from_bytes(data[24:27], "little") + 1
+      h = int.from_bytes(data[27:30], "little") + 1
+    return ("image/webp", w, h)
+  return None
+
+
+def _content_text_and_images(content: Any) -> tuple[int, int]:
+  """Returns `(text_char_count, image_block_count)` for a message content payload."""
+  if isinstance(content, str):
+    return len(content), 0
+  if isinstance(content, list):
+    chars, imgs = 0, 0
+    for part in content:
+      if not isinstance(part, dict):
+        continue
+      ptype = part.get("type", "")
+      if ptype in ("text", "input_text"):
+        chars += len(str(part.get("text") or ""))
+      elif ptype in ("image_url", "input_image"):
+        imgs += 1
+    return chars, imgs
+  return 0, 0
+
+
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
@@ -692,6 +782,11 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      blocks = list(content)
+      if isinstance(blocks[-1], dict):
+        blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": blocks}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -720,7 +815,23 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        conv = []
+        for part in content:
+          if not isinstance(part, dict):
+            continue
+          if part.get("type") == "text":
+            conv.append({"type": "input_text", "text": part.get("text", "")})
+          elif part.get("type") == "image_url":
+            img_obj = part.get("image_url")
+            url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj or "")
+            if url:
+              conv.append({"type": "input_image", "image_url": url})
+          else:
+            conv.append(part)
+        content = conv
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -954,6 +1065,225 @@ class OutOfTime(Exception):  # pylint: disable=g-bad-exception-name
   """Raised when retrying a failed model call would exceed the time budget."""
 
 
+class BudgetExhausted(Exception):  # pylint: disable=g-bad-exception-name
+  """Raised when a model request could exceed the configured USD cost ceiling."""
+
+
+MODEL_PRICING_PER_1M: tuple[tuple[str, tuple[float, float, float]], ...] = (
+    ("gemini-3.8-flash", (0.75, 0.075, 3.75)),
+    ("gemini-4-hydrogen", (1.50, 0.075, 7.50)),
+    ("gemini-4-neon", (3.00, 0.150, 15.00)),
+    ("gemini-4-carbon", (3.50, 0.350, 17.50)),
+    ("gemini-4-argon", (3.50, 0.350, 17.50)),
+    ("gemini-3.1-pro", (2.50, 0.250, 15.00)),
+    ("claude-opus-5-5", (5.00, 0.500, 25.00)),
+    ("glm-5.2", (1.00, 0.250, 4.00)),
+    ("gpt-oss-120b", (0.50, 0.100, 2.00)),
+    ("gemma-4-26b", (0.25, 0.050, 1.00)),
+    ("llama-4-maverick", (0.35, 0.070, 1.40)),
+)
+DEFAULT_PRICING_PER_1M: tuple[float, float, float] = (3.00, 0.300, 15.00)
+
+
+def model_token_rates(model_name: str) -> tuple[float, float, float]:
+  """Returns `(uncached_input, cache_read, output)` USD rates per 1M tokens."""
+  low = (model_name or "").lower()
+  rates = next(
+      (r for pat, r in MODEL_PRICING_PER_1M if pat in low),
+      DEFAULT_PRICING_PER_1M,
+  )
+  r_in = float(os.environ.get("COST_INPUT_PER_1M") or rates[0])
+  r_cache = float(os.environ.get("COST_CACHE_PER_1M") or rates[1])
+  r_out = float(os.environ.get("COST_OUTPUT_PER_1M") or rates[2])
+  return (r_in, r_cache, r_out)
+
+
+class CostBudgetTracker:
+  """Enforces cumulative USD cost limits via pre-request maximum-cost reservation."""
+
+  def __init__(
+      self,
+      cap_usd: float = 0.0,
+      prior_spent_usd: float = 0.0,
+      rates_per_1m: tuple[float, float, float] = DEFAULT_PRICING_PER_1M,
+      *,
+      strict_usage: bool = True,
+      verify_repair_reserve_usd: float | None = None,
+  ):
+    self.cap_usd = max(0.0, float(cap_usd))
+    self.enabled = self.cap_usd > 0.0
+    self.spent_usd = max(0.0, float(prior_spent_usd))
+    self.reserved_usd = 0.0
+    self._active_reservations: list[float] = []
+    self.rate_in, self.rate_cache, self.rate_out = rates_per_1m
+    self.strict_usage = bool(strict_usage)
+    self.unknown_usage = False
+    self.calls_recorded = 0
+    rem = max(0.0, self.cap_usd - self.spent_usd)
+    if verify_repair_reserve_usd is not None:
+      self.verify_repair_reserve_usd = max(0.0, float(verify_repair_reserve_usd))
+    elif self.enabled and MAX_VERIFY_ROUNDS > 0:
+      self.verify_repair_reserve_usd = min(0.60, rem * 0.12)
+    else:
+      self.verify_repair_reserve_usd = 0.0
+
+  @classmethod
+  def from_env(cls, model_name: str) -> CostBudgetTracker:
+    """Constructs a `CostBudgetTracker` from environment variables."""
+    raw_task = float(os.environ.get("MAX_TASK_COST_USD") or 0.0)
+    raw_cum = float(os.environ.get("MAX_CUMULATIVE_COST_USD") or 0.0)
+    prior = float(os.environ.get("PRIOR_CUMULATIVE_COST_USD") or 0.0)
+    if raw_task > 0 and raw_cum > 0:
+      cap = min(prior + raw_task, raw_cum)
+    elif raw_cum > 0:
+      cap = raw_cum
+    elif raw_task > 0:
+      cap = prior + raw_task
+    else:
+      cap = 0.0
+    strict = os.environ.get("STRICT_COST_USAGE", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    raw_res = os.environ.get("VERIFY_REPAIR_RESERVE_USD")
+    res_val = float(raw_res) if raw_res is not None and raw_res.strip() else None
+    return cls(
+        cap_usd=cap,
+        prior_spent_usd=prior,
+        rates_per_1m=model_token_rates(model_name),
+        strict_usage=strict,
+        verify_repair_reserve_usd=res_val,
+    )
+
+  @property
+  def effective_spent_usd(self) -> float:
+    return self.spent_usd + self.reserved_usd
+
+  @property
+  def remaining_usd(self) -> float:
+    return (
+        math.inf
+        if not self.enabled
+        else max(0.0, self.cap_usd - self.spent_usd - self.reserved_usd)
+    )
+
+  def max_call_cost_usd(
+      self, est_prompt_tokens: int, max_output_tokens: int
+  ) -> float:
+    """Computes worst-case USD cost of a single request (assuming full cache miss + max output)."""
+    p_tok = max(0, int(est_prompt_tokens))
+    o_tok = max(0, int(max_output_tokens))
+    return (p_tok * self.rate_in + o_tok * self.rate_out) / 1_000_000.0
+
+  def _pop_reservation(self) -> float:
+    if not self._active_reservations:
+      return 0.0
+    amt = self._active_reservations.pop()
+    self.reserved_usd = max(0.0, self.reserved_usd - amt)
+    return amt
+
+  def release_unstarted_reservation(self) -> float:
+    """Releases an active reservation only when a pre-generation HTTP 400 prevented inference."""
+    if not self.enabled:
+      return 0.0
+    return self._pop_reservation()
+
+  def reserve_before_call(
+      self,
+      est_prompt_tokens: int,
+      max_output_tokens: int,
+      *,
+      phase: str = "worker",
+  ) -> float:
+    """Checks and holds the request's maximum cost plus phase reserve against `cap_usd`."""
+    if not self.enabled:
+      return 0.0
+    if self.unknown_usage:
+      raise BudgetExhausted(
+          "cost guard halted session because a prior model call omitted or failed usage reconciliation"
+      )
+    max_cost = self.max_call_cost_usd(est_prompt_tokens, max_output_tokens)
+    holdback = self.verify_repair_reserve_usd if phase == "worker" else 0.0
+    if self.spent_usd + self.reserved_usd + holdback + max_cost > self.cap_usd + 1e-12:
+      raise BudgetExhausted(
+          f"next request max cost ${max_cost:.4f} (+ ${holdback:.4f} reserve)"
+          f" exceeds remaining budget ${self.remaining_usd:.4f}"
+          f" (spent=${self.spent_usd:.4f} reserved=${self.reserved_usd:.4f}"
+          f" / cap=${self.cap_usd:.4f})"
+      )
+    self._active_reservations.append(max_cost)
+    self.reserved_usd += max_cost
+    return max_cost
+
+  def note_uncertain_attempt(
+      self,
+      est_prompt_tokens: int,
+      est_output_tokens: int = 1,
+  ) -> float:
+    """Commits conservative cost for an interrupted or errored request without usage telemetry."""
+    if not self.enabled:
+      return 0.0
+    self._pop_reservation()
+    charged = self.max_call_cost_usd(
+        max(0, int(est_prompt_tokens)), max(1, int(est_output_tokens))
+    )
+    self.spent_usd += charged
+    self.calls_recorded += 1
+    self.unknown_usage = True
+    if self.strict_usage:
+      raise BudgetExhausted(
+          "interrupted stream ended with uncertain token usage while strict cost budget is active"
+      )
+    return charged
+
+  def record_usage(
+      self,
+      usage: Any,
+      *,
+      fallback_prompt_tokens: int = 0,
+      fallback_output_tokens: int = 0,
+  ) -> float:
+    """Reconciles outstanding reservation against actual request cost or halts on missing usage."""
+    if self.enabled:
+      self._pop_reservation()
+    if usage is None:
+      if self.enabled and self.strict_usage:
+        self.unknown_usage = True
+        self.spent_usd += self.max_call_cost_usd(
+            fallback_prompt_tokens, max(1, fallback_output_tokens)
+        )
+        self.calls_recorded += 1
+        raise BudgetExhausted(
+            "missing token usage record while strict cost budget is active"
+        )
+      return 0.0
+    in_tok = max(0, int(getattr(usage, "prompt_tokens", 0) or 0))
+    out_tok = max(0, int(getattr(usage, "completion_tokens", 0) or 0))
+    cached = max(
+        0,
+        int(
+            getattr(
+                getattr(usage, "prompt_tokens_details", None),
+                "cached_tokens",
+                0,
+            )
+            or 0
+        ),
+    )
+    cached = min(in_tok, cached)
+    uncached = max(0, in_tok - cached)
+    cost = (
+        uncached * self.rate_in
+        + cached * self.rate_cache
+        + out_tok * self.rate_out
+    ) / 1_000_000.0
+    self.spent_usd += cost
+    self.calls_recorded += 1
+    return cost
+
+
 class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
   """Raised when a streamed reply is cut off by its per-call deadline."""
 
@@ -1018,9 +1348,13 @@ class Agent:
       *,
       read_only: bool = False,
       shared_mcp: dict[str, tuple[MCPServer, dict[str, Any]]] | None = None,
+      budget: CostBudgetTracker | None = None,
+      phase: str = "",
   ):
     self.session = session
     self.read_only = read_only
+    self.budget = budget
+    self.phase = phase or ("verify" if read_only else "worker")
     self.guard_state = guard_state or engineering_guard.GuardState(
         session_id=str(session.task.get("session") or "default"),
         workdir=session.workdir,
@@ -1033,15 +1367,21 @@ class Agent:
         )
     )
     if read_only:
-      self.tools = [
-          t for t in TOOLS if t["function"]["name"] in ("bash", "read_file")
-      ] + [
-          t
-          for t in engineering_guard.GUARD_TOOL_SPECS
-          if t["function"]["name"] == "audit_deliverables"
-      ]
+      self.tools = (
+          [t for t in TOOLS if t["function"]["name"] in ("bash", "read_file")]
+          + [
+              t
+              for t in engineering_guard.GUARD_TOOL_SPECS
+              if t["function"]["name"] == "audit_deliverables"
+          ]
+          + list(engineering_guard.ENGINEERING_CHECK_TOOL_SPECS)
+      )
     else:
-      self.tools = list(TOOLS) + list(engineering_guard.GUARD_TOOL_SPECS)
+      self.tools = (
+          list(TOOLS)
+          + list(engineering_guard.GUARD_TOOL_SPECS)
+          + list(engineering_guard.ENGINEERING_CHECK_TOOL_SPECS)
+      )
       if self._finalist_enabled:
         self.tools += list(finalist_search.FINALIST_TOOL_SPECS)
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
@@ -1049,6 +1389,16 @@ class Agent:
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
     self.tool_turns = 0
+    self.exec_check_calls = 0
+    self.failed_bash_check = ""
+    self.failed_bash_cmd = ""
+    self.failed_bash_checks: dict[str, str] = {}
+    self.failed_check_error = ""
+    self.truncated_at_limit = False
+    self.unverified_pass = False
+    self.vision_enabled = True
+    self._turn_images: dict[str, tuple[str, str, str, str]] = {}
+    self._active_call_id = ""
     self.written_files: set[str] = set()
     self._read_sem = asyncio.Semaphore(READ_ONLY_CONCURRENCY)
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
@@ -1072,6 +1422,7 @@ class Agent:
     self.token_limit = other.token_limit
     self.effort = dict(other.effort)
     self.responses = other.responses
+    self.vision_enabled = other.vision_enabled
 
   def _init_finish_margin(self) -> float | None:
     """Computes `self.finish_margin` from remaining session time."""
@@ -1084,8 +1435,12 @@ class Agent:
     return left
 
   def append_user(self, content: str) -> None:
-    """Appends a user turn, merging if the previous message is also `user`."""
-    if self.messages and self.messages[-1]["role"] == "user":
+    """Appends a user turn, merging only when the previous user turn is plain text."""
+    if (
+        self.messages
+        and self.messages[-1]["role"] == "user"
+        and isinstance(self.messages[-1].get("content"), str)
+    ):
       self.messages[-1] = {
           **self.messages[-1],
           "content": f"{self.messages[-1]['content']}\n\n{content}",
@@ -1093,7 +1448,9 @@ class Agent:
     else:
       self.messages.append({"role": "user", "content": content})
 
-  async def run(self, max_turns: int | None = None) -> str:
+  async def run(
+      self, max_turns: int | None = None, workspace_recon: str = ""
+  ) -> str:
     """Runs the primary worker loop until the initial deliverable answer."""
     mcp = await self.connect_mcp()
     left = self._init_finish_margin()
@@ -1104,9 +1461,12 @@ class Agent:
     )
     if self._finalist_enabled:
       sys_prompt += finalist_search.FINALIST_SYSTEM_ADDENDUM
+    user_init = self.session.instruction
+    if workspace_recon:
+      user_init = f"{user_init}\n\n[Container environment snapshot]\n{workspace_recon}"
     self.messages = [
         {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": self.session.instruction},
+        {"role": "user", "content": user_init},
     ]
     return await self._loop(max_turns=max_turns, update_final=True)
 
@@ -1117,8 +1477,13 @@ class Agent:
       update_final: bool = False,
   ) -> str:
     """Continues the existing conversation with a bounded staged repair prompt."""
-    self.append_user(prompt)
-    return await self._loop(max_turns=max_turns, update_final=update_final)
+    prev_phase = self.phase
+    self.phase = "repair"
+    try:
+      self.append_user(prompt)
+      return await self._loop(max_turns=max_turns, update_final=update_final)
+    finally:
+      self.phase = prev_phase
 
   async def run_verifier(
       self, prompt: str, max_turns: int | None = None
@@ -1126,6 +1491,14 @@ class Agent:
     """Runs a fresh-context read-only Blind Verifier session."""
     mcp = await self.connect_mcp()
     self._init_finish_margin()
+    self.phase = "verify"
+    self.exec_check_calls = 0
+    self.failed_bash_check = ""
+    self.failed_bash_cmd = ""
+    self.failed_bash_checks: dict[str, str] = {}
+    self.failed_check_error = ""
+    self.truncated_at_limit = False
+    self.unverified_pass = False
     self.messages = [
         {
             "role": "system",
@@ -1142,24 +1515,36 @@ class Agent:
       self, max_turns: int | None = None, update_final: bool = True
   ) -> str:
     """Executes the model/tool turn loop until completion or budget limit."""
-    nudges, head, turns_in_loop = 0, "", 0
+    nudges, exec_nudges, head, turns_in_loop = 0, 0, "", 0
+    draft_reminded, wrap_reminded, verify_reminded = False, False, False
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
+        self.truncated_at_limit = True
         return await self.finish("Time is almost up.", update_final=update_final)
       if max_turns is not None and turns_in_loop >= max_turns:
+        self.truncated_at_limit = True
         return await self.finish(
             "Step budget for this pass is reached.", update_final=update_final
         )
       try:
         reply = await self.complete(head=head if update_final else None)
       except OutOfTime:
+        self.truncated_at_limit = True
         return await self.finish(
             "Time is almost up, and the model is not answering.",
             update_final=update_final,
         )
+      except BudgetExhausted as exc:
+        self.truncated_at_limit = True
+        await self.session.log(f"[budget] stopping {self.phase} loop: {exc}")
+        return await self.finish(
+            "Cost allowance for this pass is reached.",
+            update_final=update_final,
+        )
       # what it streamed is the answer if the summary call fails too
       except CutOff:
+        self.truncated_at_limit = True
         return await self.finish("Time is almost up.", update_final=update_final)
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
@@ -1184,6 +1569,23 @@ class Agent:
               ),
           })
           continue
+        if (
+            self.read_only
+            and REQUIRE_VERIFIER_EXEC
+            and self.exec_check_calls == 0
+            and parse_verifier_verdict_status(text) == "pass"
+        ):
+          if exec_nudges < 1 and (max_turns is None or turns_in_loop < max_turns):
+            exec_nudges += 1
+            self.append_user(
+                "VERDICT: PASS cannot be accepted before executing at least one"
+                " structured numerical or geometric check against current"
+                " deliverables on disk. Call run_engineering_checks with"
+                " measured actual and limit values now, then state"
+                " VERDICT: PASS or VERDICT: FAIL."
+            )
+            continue
+          self.unverified_pass = True
         if visible(reply.text) or nudges >= 2:
           return text or (self.session.final_message if update_final else "")
         nudges += 1  # only consecutive empty turns end the run
@@ -1201,9 +1603,72 @@ class Agent:
       turns_in_loop += 1
       self.tool_turns += 1
       await self.execute_tool_calls(reply, arguments)
+      notes_after: list[str] = []
       left = self.session.time_left()
       if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+        notes_after.append(f"[{int(left // 60)} minutes left]")
+      if max_turns is not None and max_turns >= 6:
+        if (
+            not self.read_only
+            and self.phase == "worker"
+            and not draft_reminded
+            and turns_in_loop >= max(3, int(max_turns * 0.50))
+        ):
+          draft_reminded = True
+          has_valid_draft = False
+          if self.guard_state.deliverables:
+            draft_audit = await engineering_guard.audit_deliverables_direct(
+                self.session, self.guard_state
+            )
+            checked = draft_audit.get("checked") or []
+            has_valid_draft = bool(
+                draft_audit.get("ok")
+                and checked
+                and all(
+                    item.get("ok") and int(item.get("size") or 0) > 0
+                    for item in checked
+                )
+            )
+          if not has_valid_draft:
+            notes_after.append(
+                "[pacing checkpoint: 50% of worker step budget used without a"
+                " verified deliverable draft on disk; register required"
+                " deliverables in ledger_upsert, write a complete working"
+                " baseline deliverable now, and audit it]"
+            )
+        elif (
+            not self.read_only
+            and not wrap_reminded
+            and turns_in_loop >= max(4, int(max_turns * 0.85))
+        ):
+          wrap_reminded = True
+          rem_steps = max(0, max_turns - turns_in_loop)
+          notes_after.append(
+              f"[pacing warning: {rem_steps} step(s) remaining in this pass;"
+              " finalize deliverables on disk, run audit_deliverables and"
+              " run_engineering_checks, and prepare your final summary]"
+          )
+        elif (
+            self.read_only
+            and not verify_reminded
+            and turns_in_loop >= max(3, int(max_turns * 0.68))
+            and self.exec_check_calls == 0
+        ):
+          verify_reminded = True
+          notes_after.append(
+              "[verifier checkpoint: stop exploratory file browsing and execute"
+              " structured numerical/geometric checks via run_engineering_checks"
+              " against current deliverables on disk now]"
+          )
+      if notes_after:
+        suffix = "\n" + "\n".join(notes_after)
+        last_msg = self.messages[-1]
+        if isinstance(last_msg.get("content"), str):
+          last_msg["content"] += suffix
+        elif isinstance(last_msg.get("content"), list) and last_msg["content"]:
+          first_blk = last_msg["content"][0]
+          if isinstance(first_blk, dict) and first_blk.get("type") == "text":
+            first_blk["text"] = f"{first_blk.get('text', '')}{suffix}"
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1239,6 +1704,7 @@ class Agent:
     order.
     """
     items = list(zip(reply.calls.values(), arguments, strict=True))
+    self._turn_images.clear()
 
     async def _run_one(
         call: dict[str, Any], args: dict[str, Any] | str, gated: bool
@@ -1247,9 +1713,9 @@ class Agent:
         result = args
       elif gated:
         async with self._read_sem:
-          result = await self.run_tool(call["name"], args)
+          result = await self.run_tool(call["name"], args, call_id=call["id"])
       else:
-        result = await self.run_tool(call["name"], args)
+        result = await self.run_tool(call["name"], args, call_id=call["id"])
       if reply.finish == "length" and isinstance(args, str):
         result += (
             f" Your reply hit the {self.max_output}-token output limit; write"
@@ -1285,24 +1751,86 @@ class Agent:
         )
         idx += 1
 
+    if self._turn_images and self.vision_enabled:
+      ordered_imgs = [
+          self._turn_images[c["id"]]
+          for c, _ in items
+          if c["id"] in self._turn_images
+      ]
+      if ordered_imgs:
+        attached = ordered_imgs[:MAX_IMAGES_PER_TURN]
+        overflow = ordered_imgs[MAX_IMAGES_PER_TURN:]
+        desc = ", ".join(f"{p} ({d})" for p, _, d, _ in attached)
+        header = (
+            f"[Visual drawing attachment(s) from read_file: {desc}."
+            " Reconcile coordinate origin/axes, room bounds, and complete"
+            " equipment counts/dimensions against all schedules.]"
+        )
+        if overflow:
+          more = ", ".join(p for p, _, _, _ in overflow)
+          header += (
+              f" (Deferred {len(overflow)} extra image(s) in this batch:"
+              f" {more}; call read_file on them in a follow-up turn.)"
+          )
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": header}]
+        for _, mime, _, b64 in attached:
+          blocks.append(
+              {
+                  "type": "image_url",
+                  "image_url": {"url": f"data:{mime};base64,{b64}"},
+              }
+          )
+        self.messages.append(
+            {"role": "user", "content": blocks, "_ple_vision": True}
+        )
+        self._evict_old_images(MAX_ACTIVE_IMAGES)
+      self._turn_images.clear()
+
+  def _evict_old_images(self, max_keep: int) -> int:
+    """Replaces older inline image blocks with compact text notes to bound context."""
+    img_msg_indices: list[tuple[int, int]] = []
+    for idx, msg in enumerate(self.messages):
+      content = msg.get("content")
+      if isinstance(content, list):
+        n_img = sum(
+            1
+            for p in content
+            if isinstance(p, dict) and p.get("type") in ("image_url", "input_image")
+        )
+        if n_img > 0:
+          img_msg_indices.append((idx, n_img))
+    total_imgs = sum(n for _, n in img_msg_indices)
+    evicted = 0
+    for idx, n_img in img_msg_indices:
+      if total_imgs <= max(0, max_keep):
+        break
+      content = self.messages[idx].get("content") or []
+      kept_texts = [
+          str(p.get("text") or "")
+          for p in content
+          if isinstance(p, dict) and p.get("type") in ("text", "input_text")
+      ]
+      note = (
+          ("\n".join(t for t in kept_texts if t) + "\n")
+          if kept_texts
+          else ""
+      ) + "[... earlier visual attachment evicted to save context; call read_file again if needed ...]"
+      self.messages[idx] = {"role": "user", "content": note}
+      total_imgs -= n_img
+      evicted += n_img
+    return evicted
+
   async def finish(self, why: str, update_final: bool = True) -> str:
-    """Prompts the model for a final summary without tools when time is up.
-
-    Args:
-      why: Reason string prepended to the wrap-up prompt.
-      update_final: Whether to update/fallback to `self.session.final_message`.
-
-    Returns:
-      The final summary text, falling back to `self.session.final_message` when
-      `update_final` is True.
-    """
+    """Prompts the model for a final summary without tools when time or budget is up."""
     prompt = (
         f"{why} Stop working now and answer with your final "
         "summary: what you delivered, where, and the key results."
         if not self.read_only
         else (
-            f"{why} Stop inspecting now and emit your final line "
-            "(VERDICT: PASS or VERDICT: FAIL with defects)."
+            f"{why} Stop inspecting now. Emit VERDICT: PASS only if you have"
+            " already completed independent numerical/geometric verification of"
+            " every hard constraint; emit VERDICT: FAIL with defects if you"
+            " confirmed a violation; otherwise emit VERDICT: INDETERMINATE."
         )
     )
     self.append_user(prompt)
@@ -1312,6 +1840,11 @@ class Agent:
     reserve = (
         0 if left is None else left - max(5, taskbridge.time_share(left, 30))
     )
+    prev_phase = self.phase
+    prev_ceiling = self.output_ceiling
+    self.phase = "finish"
+    if self.budget is not None and self.budget.enabled:
+      self.output_ceiling = min(self.output_ceiling, 4096)
     try:
       text = visible(
           (
@@ -1322,8 +1855,11 @@ class Agent:
               )
           ).text
       )
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (CutOff, openai.OpenAIError, OutOfTime, BudgetExhausted):
       text = ""
+    finally:
+      self.phase = prev_phase
+      self.output_ceiling = prev_ceiling
     if update_final:
       if text:
         self.session.final_message = text
@@ -1480,6 +2016,14 @@ class Agent:
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
     while True:
+      reply: Reply | None = None
+      est_attempt_in = max(
+          self.prompt_tokens,
+          self.estimate_prompt_tokens(
+              chars_per_token=3,
+              include_tools=True,
+          ),
+      )
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
@@ -1499,6 +2043,25 @@ class Agent:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
+        if (
+            self.budget is not None
+            and self.budget.enabled
+            and (
+                isinstance(exc, StreamCut)
+                or self.budget.reserved_usd > 0.0
+                or (
+                    reply is not None
+                    and reply.usage is None
+                    and bool(reply.text or reply.reasoning or reply.calls)
+                )
+            )
+        ):
+          partial_chars = len(
+              (reply.text if reply else "") + (reply.reasoning if reply else "")
+          )
+          self.budget.note_uncertain_attempt(
+              est_attempt_in, max(1, partial_chars // 3)
+          )
       wait = next(waits, None)
       if wait is None:
         raise failure
@@ -1537,11 +2100,29 @@ class Agent:
           or self.cut_unread()
       )
     return (
-        self.use_responses(error)
+        self.drop_vision(error)
+        or self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
         or self.shrink_output(error)
     )
+
+  def drop_vision(self, error: str) -> bool:
+    """Disables inline `image_url` attachments if a text-only endpoint rejects them."""
+    if not self.vision_enabled:
+      return False
+    has_imgs = any(
+        isinstance(m.get("content"), list) for m in self.messages
+    )
+    if not has_imgs or not re.search(
+        r"image_url|input_image|image|vision|multimodal|content.*string",
+        error,
+        re.IGNORECASE,
+    ):
+      return False
+    self.vision_enabled = False
+    self._evict_old_images(0)
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there."""
@@ -1631,15 +2212,42 @@ class Agent:
         min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
     )
 
-  def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token."""
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
-    )
+  def estimate_prompt_tokens(
+      self,
+      chars_per_token: int = 4,
+      *,
+      messages: list[dict[str, Any]] | None = None,
+      include_tools: bool = True,
+  ) -> int:
+    """Estimates prompt token count including tool schemas, framing, and vision blocks."""
+    div = max(1, int(chars_per_token))
+    msg_list = self.messages if messages is None else messages
+    total_chars = 0
+    total_images = 0
+    for m in msg_list:
+      c_chars, c_imgs = _content_text_and_images(m.get("content"))
+      total_chars += c_chars + 24
+      total_images += c_imgs
+      rest = {
+          k: v
+          for k, v in m.items()
+          if k not in ("content", "output_items", "_ple_vision")
+      }
+      total_chars += len(json.dumps(rest))
+    if include_tools and self.tools:
+      total_chars += len(json.dumps(self.tools))
+    return total_chars // div + total_images * 1200 + 32
+
+  def _outbound_messages(
+      self, messages: list[dict[str, Any]]
+  ) -> list[dict[str, Any]]:
+    """Strips internal `_ple_vision` tags before sending messages to an endpoint."""
+    return [
+        {k: v for k, v in m.items() if k != "_ple_vision"}
+        if "_ple_vision" in m
+        else m
+        for m in messages
+    ]
 
   async def stream(
       self,
@@ -1651,15 +2259,30 @@ class Agent:
     """Streams a single chat completion call up to `reserve` seconds before end."""
     left = self.session.time_left()
     self.max_output = self.output_limit()
+    est_in = max(
+        self.prompt_tokens if messages is self.messages else 0,
+        self.estimate_prompt_tokens(
+            chars_per_token=3,
+            messages=messages,
+            include_tools=True,
+        ),
+    )
+    budget_reserved = False
+    if self.budget is not None and self.budget.enabled:
+      self.budget.reserve_before_call(
+          est_in, self.max_output, phase=self.phase
+      )
+      budget_reserved = True
+    outbound = self._outbound_messages(messages)
     reply = Reply()
 
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice)
+        await self.respond(reply, outbound, tool_choice)
         return
       stream = await client.chat.completions.create(
           model=MODEL,
-          messages=marked(messages),
+          messages=marked(outbound),
           tools=self.tools,
           tool_choice=tool_choice,
           stream=True,
@@ -1690,11 +2313,53 @@ class Agent:
         self.session.final_message = (
             visible(head + reply.text) or self.session.final_message
         )
+      if budget_reserved and self.budget is not None and self.budget.enabled:
+        partial_chars = len(reply.text + reply.reasoning)
+        if isinstance(exc, asyncio.CancelledError):
+          try:
+            self.budget.note_uncertain_attempt(
+                est_in, max(1, partial_chars // 3)
+            )
+          except BudgetExhausted:
+            pass
+          raise
+        self.budget.note_uncertain_attempt(
+            est_in, max(1, partial_chars // 3)
+        )
       if isinstance(exc, asyncio.CancelledError):
         raise
       raise CutOff() from None
+    except (StreamCut, StreamBadRequest) as exc:
+      has_partial = bool(
+          reply.text or reply.reasoning or reply.calls or reply.usage is not None
+      )
+      if budget_reserved and self.budget is not None and self.budget.enabled:
+        if isinstance(exc, StreamBadRequest) and not has_partial:
+          self.budget.release_unstarted_reservation()
+          budget_reserved = False
+        else:
+          partial_chars = len(reply.text + reply.reasoning)
+          self.budget.note_uncertain_attempt(
+              est_in, max(1, partial_chars // 3)
+          )
+      raise
     except openai.APIError as exc:
       # the SDK raises an error sent inside a chat stream as an APIError
+      has_partial = bool(reply.text or reply.reasoning or reply.calls or reply.usage is not None)
+      is_pre_gen_400 = (
+          isinstance(exc, openai.APIStatusError)
+          and exc.status_code == 400
+          and not has_partial
+      )
+      if budget_reserved and self.budget is not None and self.budget.enabled:
+        if is_pre_gen_400:
+          self.budget.release_unstarted_reservation()
+          budget_reserved = False
+        else:
+          partial_chars = len(reply.text + reply.reasoning)
+          self.budget.note_uncertain_attempt(
+              est_in, max(1, partial_chars // 3)
+          )
       said = {
           "message": getattr(exc, "message", None) or str(exc),
           "type": getattr(exc, "type", None),
@@ -1766,11 +2431,19 @@ class Agent:
           reply.finish = reason if reason == "content_filter" else "length"
 
   async def record(self, reply: Reply) -> None:
-    """Updates `prompt_tokens` from `reply` and reports token usage."""
+    """Updates `prompt_tokens` and `budget` from `reply` and reports token usage."""
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
+      if self.budget is not None:
+        self.budget.record_usage(
+            None,
+            fallback_prompt_tokens=self.prompt_tokens,
+            fallback_output_tokens=max(1, len(reply.text or "") // 3),
+        )
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
+    if self.budget is not None:
+      self.budget.record_usage(reply.usage)
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:
@@ -1788,11 +2461,50 @@ class Agent:
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
 
-  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+  async def run_tool(
+      self, name: str, args: dict[str, Any], *, call_id: str = ""
+  ) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output."""
     role = "verifier:" if self.read_only else ""
     await self.session.log(f"{role}{name} {json.dumps(args)[:400]}")
     try:
+      if engineering_guard.is_engineering_check_tool(name):
+        raw_res = await engineering_guard.handle_guard_tool(
+            self.session, self.guard_state, name, args
+        )
+        try:
+          parsed_chk = json.loads(raw_res)
+        except ValueError:
+          parsed_chk = {}
+        chk_items = (
+            parsed_chk.get("checks")
+            if isinstance(parsed_chk, dict)
+            else None
+        )
+        has_measured_check = bool(
+            isinstance(chk_items, list)
+            and chk_items
+            and any(
+                isinstance(c, dict)
+                and isinstance(c.get("actual"), (int, float))
+                and not isinstance(c.get("actual"), bool)
+                and isinstance(c.get("limit"), (int, float))
+                and not isinstance(c.get("limit"), bool)
+                for c in chk_items
+            )
+        )
+        if has_measured_check:
+          self.exec_check_calls += 1
+        else:
+          err_txt = ""
+          if isinstance(parsed_chk, dict):
+            err_txt = str(
+                parsed_chk.get("reason")
+                or "; ".join(parsed_chk.get("failed_hard") or [])
+                or "missing measured check evidence"
+            )
+          self.failed_check_error = (err_txt or raw_res)[:240]
+        return clip(raw_res)
       if engineering_guard.is_guard_tool(name):
         if self.read_only and name != "audit_deliverables":
           return f"error: verifier is read-only; cannot call {name}"
@@ -1837,17 +2549,39 @@ class Agent:
         return self.find_mcp(str(args.get("query", "")))
       if self.read_only and name in ("write_file", "edit_file"):
         return f"error: verifier is read-only; cannot call {name}"
+      if name == "read_file":
+        return clip(await self.read_file(call_id=call_id, **args))
+      cmd_raw = str(args.get("command") or "").strip() if name == "bash" else ""
+      is_bash_assert_cmd = name == "bash" and bool(
+          re.search(r"\b(?:python3?|pytest)\b", cmd_raw)
+      ) and not bool(
+          re.fullmatch(
+              r"(?:python3?|pytest)\s+(?:--version|-V|--help|-h)", cmd_raw
+          )
+      )
       handler = {
           "bash": self.bash,
-          "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
-      return (
-          clip(await handler(**args))
-          if handler
-          else f"error: there is no tool named {name}"
-      )
+      if not handler:
+        return f"error: there is no tool named {name}"
+      out_str = await handler(**args)
+      # Shell commands are inspection-only and never increment exec_check_calls,
+      # while any non-zero Python/pytest assertion exit in the verifier is tracked
+      # as a failed check unless that exact command later succeeds.
+      if is_bash_assert_cmd:
+        if out_str.startswith("exit code 0\n"):
+          self.failed_bash_checks.pop(cmd_raw, None)
+          if self.failed_bash_cmd == cmd_raw:
+            self.failed_bash_cmd = ""
+            self.failed_bash_check = ""
+        else:
+          self.failed_bash_check = out_str[:240]
+          if self.read_only:
+            self.failed_bash_cmd = cmd_raw
+            self.failed_bash_checks[cmd_raw] = out_str[:240]
+      return clip(out_str)
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -1883,9 +2617,34 @@ class Agent:
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
     )
 
-  async def read_file(self, path: str) -> str:
-    """Reads a UTF-8 text file from `path` in the task container."""
-    data = await self.session.read_file(self.path(path))
+  async def read_file(self, path: str, *, call_id: str = "") -> str:
+    """Reads a UTF-8 text file or queues an inline visual drawing from `path`."""
+    resolved = self.path(path)
+    data = await self.session.read_file(resolved)
+    img = _detect_image_info(resolved, data)
+    if img is not None:
+      mime, w, h = img
+      dim = f"{w}x{h} px" if (w and h) else "dimensions unknown"
+      if not self.vision_enabled:
+        return (
+            f"{path} is an image ({mime}, {dim}, {len(data)} bytes); visual"
+            " attachments are disabled for this endpoint, so inspect with"
+            " python3 via bash."
+        )
+      if len(data) > MAX_IMAGE_BYTES:
+        return (
+            f"{path} is an image ({mime}, {dim}, {len(data)} bytes), over the"
+            f" {MAX_IMAGE_BYTES}-byte inline vision limit; downsample or crop"
+            " via python3 (PIL) and call read_file on the smaller PNG."
+        )
+      if call_id:
+        b64 = base64.b64encode(data).decode("ascii")
+        self._turn_images[call_id] = (path, mime, dim, b64)
+        return (
+            f"Loaded visual drawing/image {path} ({mime}, {dim},"
+            f" {len(data)} bytes); attached for visual inspection."
+        )
+      return f"Image file {path} ({mime}, {dim}, {len(data)} bytes)."
     if b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
@@ -1942,6 +2701,7 @@ class Agent:
     the injected summary message so hard constraints, units, bounds, and
     deliverable paths survive compaction verbatim.
     """
+    evicted_imgs = self._evict_old_images(2 if not force else 0)
     unread = {id(m) for m in self.unread()}
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
@@ -1960,8 +2720,11 @@ class Agent:
             " ...]"
         )
         cuts.append(n)
-    if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
+    if cuts or evicted_imgs:
+      await self.session.log(
+          f"context: cut {len(cuts)} old tool results"
+          + (f", evicted {evicted_imgs} old image(s)" if evicted_imgs else "")
+      )
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
           not force
@@ -1975,18 +2738,44 @@ class Agent:
     while cut > 3 and self.messages[cut]["role"] == "tool":
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
-      return bool(cuts)
+      return bool(cuts or evicted_imgs)
+    self._evict_old_images(0)
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
       )
-    except (TimeoutError, openai.APIError, StreamCut) as exc:
+    except (
+        TimeoutError,
+        CutOff,
+        openai.APIError,
+        StreamBadRequest,
+        StreamCut,
+        BudgetExhausted,
+    ) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
-      return bool(cuts)
+      return bool(cuts or evicted_imgs)
+    if notes.finish is None and self.budget is not None and self.budget.enabled:
+      try:
+        self.budget.note_uncertain_attempt(
+            self.estimate_prompt_tokens(include_tools=True),
+            max(1, len(notes.text or "") // 3),
+        )
+      except BudgetExhausted as exc:
+        await self.session.log(f"[budget] compaction truncated: {exc}")
+        return bool(cuts or evicted_imgs)
+    elif self.budget is not None:
+      try:
+        self.budget.record_usage(
+            notes.usage,
+            fallback_prompt_tokens=self.estimate_prompt_tokens(),
+            fallback_output_tokens=max(1, len(notes.text or "") // 3),
+        )
+      except BudgetExhausted as exc:
+        await self.session.log(f"[budget] compaction usage check: {exc}")
     await self.report(notes)
     if notes.finish is None:
       await self.session.log(
@@ -2073,6 +2862,7 @@ def _build_verifier_prompt(
     claims: dict[str, Any],
     written_files: set[str],
     round_idx: int,
+    workspace_recon: str = "",
 ) -> str:
   """Constructs the Fresh-Context Blind Verifier prompt."""
   anchor = engineering_guard.render_ledger_anchor(guard_state) or "(none recorded)"
@@ -2082,6 +2872,17 @@ def _build_verifier_prompt(
       if guard_state.irreversible_mcp_calls
       else "(none)"
   )
+  recon_block = (
+      f"=== WORKSPACE & ENVIRONMENT SNAPSHOT ===\n{workspace_recon}\n\n"
+      if workspace_recon
+      else ""
+  )
+  check_block = ""
+  if guard_state.last_check_report:
+    check_block = (
+        "=== REGISTERED ENGINEERING CHECKS ===\n"
+        f"{json.dumps(guard_state.last_check_report, ensure_ascii=False, indent=2)}\n\n"
+    )
   claim_block = ""
   if guard_state.quantities or guard_state.decisions:
     claim_block = (
@@ -2092,6 +2893,7 @@ def _build_verifier_prompt(
       f"Verification round {round_idx} of {MAX_VERIFY_ROUNDS}.\n\n"
       "=== RAW TASK INSTRUCTION ===\n"
       f"{session.instruction}\n\n"
+      f"{recon_block}"
       "=== WORKER CANDIDATE SUMMARY ===\n"
       f"{summary or '(empty summary)'}\n\n"
       "=== PINNED CONSTRAINT LEDGER ===\n"
@@ -2102,10 +2904,12 @@ def _build_verifier_prompt(
       f"{irreversible}\n\n"
       "=== DETERMINISTIC AUDIT RESULT ===\n"
       f"{json.dumps(audit, ensure_ascii=False, indent=2)}\n\n"
+      f"{check_block}"
       f"{claim_block}"
       "Independently audit the actual deliverables on disk against the raw task "
-      "instruction. End with VERDICT: PASS or VERDICT: FAIL followed by "
-      "numbered actionable defects."
+      "instruction by executing your own numerical/geometric verification checks "
+      "(via run_engineering_checks or python3). End with VERDICT: PASS or "
+      "VERDICT: FAIL followed by numbered actionable defects."
   )
 
 
@@ -2397,6 +3201,8 @@ async def _finalize_post_repair(
     round_label: str,
     is_final_round: bool,
     repair_completed: bool = True,
+    failed_verifier_cmd: str = "",
+    failed_verifier_cmds: list[str] | None = None,
 ) -> str:
   """Validates staged repair output, committing on pass or restoring paired state on failure."""
   target_paths = _effective_target_paths(session, worker, guard_state)
@@ -2425,8 +3231,94 @@ async def _finalize_post_repair(
       f" issues={len(audit_after.get('issues') or [])}"
   )
 
-  if not repair_completed or not audit_after.get("ok"):
+  checks_after: dict[str, Any] = {"ok": True, "checks": [], "failed_hard": []}
+  engineering_regressed = False
+  pre_reg_checks = pre_repair_bundle.get("registered_checks")
+  if isinstance(pre_reg_checks, dict) and pre_reg_checks:
+    for rcid, rentry in pre_reg_checks.items():
+      guard_state.registered_checks.setdefault(rcid, copy.deepcopy(rentry))
+  pre_rep = pre_repair_bundle.get("last_check_report")
+  pre_hard_ids: set[str] = set()
+  pre_failed_ids: set[str] | None = None
+  if isinstance(pre_rep, dict) and isinstance(pre_rep.get("checks"), list) and pre_rep["checks"]:
+    pre_hard_ids = {
+        str(c.get("id")) for c in pre_rep["checks"] if c.get("hard", True)
+    }
+    pre_failed_ids = {
+        str(c.get("id"))
+        for c in pre_rep["checks"]
+        if c.get("hard", True) and not c.get("passed")
+    }
+  post_failed_ids: set[str] = set()
+  if repair_completed and audit_after.get("ok") and guard_state.registered_checks:
+    checks_after = await engineering_guard.reverify_registered_checks(
+        session, guard_state, target_paths
+    )
+    after_list = checks_after.get("checks") or []
+    post_hard_ids = {
+        str(c.get("id")) for c in after_list if c.get("hard", True)
+    }
+    post_failed_ids = {
+        str(c.get("id"))
+        for c in after_list
+        if c.get("hard", True) and not c.get("passed")
+    }
+    missing_req_ids = pre_hard_ids - post_hard_ids
+    if missing_req_ids:
+      post_failed_ids |= missing_req_ids
+      for mid in sorted(missing_req_ids):
+        checks_after.setdefault("failed_hard", []).append(
+            f"{mid}: required hard check missing after repair"
+        )
+      checks_after["ok"] = False
+    if not after_list:
+      post_failed_ids |= (pre_hard_ids or {"__check_exec_failed__"})
+      checks_after["ok"] = False
+    post_failed = list(checks_after.get("failed_hard") or [])
+    await session.log(
+        f"[{round_label}] post-repair engineering checks"
+        f" ok={checks_after.get('ok')}"
+        f" failed_hard={len(post_failed)}"
+    )
+    if pre_failed_ids is not None and guard_state.has_snapshot:
+      newly_broken = post_failed_ids - pre_failed_ids
+      if newly_broken or len(post_failed_ids) > len(pre_failed_ids):
+        engineering_regressed = True
+  verifier_cmds_to_run = list(
+      dict.fromkeys(
+          [c for c in (failed_verifier_cmds or []) if c]
+          + ([failed_verifier_cmd] if failed_verifier_cmd else [])
+      )
+  )
+  if repair_completed and audit_after.get("ok") and verifier_cmds_to_run:
+    still_failing_bash: list[str] = []
+    for idx_v, vcmd in enumerate(verifier_cmds_to_run, 1):
+      re_res = await session.exec(vcmd)
+      if re_res.get("exit_code"):
+        out_tail = str(re_res.get("output") or "").strip()[:200]
+        still_failing_bash.append(
+            f"verifier_script_{idx_v} (exit {re_res.get('exit_code')}): {out_tail or 'non-zero exit'}"
+        )
+    if still_failing_bash:
+      checks_after["ok"] = False
+      checks_after.setdefault("failed_hard", []).extend(still_failing_bash)
+      if pre_failed_ids is None:
+        pre_failed_ids = set()
+      for idx_f in range(1, len(still_failing_bash) + 1):
+        pre_failed_ids.add(f"verifier_script_{idx_f}")
+        post_failed_ids.add(f"verifier_script_{idx_f}")
+      await session.log(
+          f"[{round_label}] post-repair verifier script re-check"
+          f" ok=False failed_hard={len(still_failing_bash)}"
+      )
+
+  if not repair_completed or not audit_after.get("ok") or engineering_regressed:
     failure_issues = list(audit_after.get("issues") or [])
+    if engineering_regressed:
+      failure_issues.extend(
+          f"post-repair engineering regression: {msg}"
+          for msg in (checks_after.get("failed_hard") or [])[:5]
+      )
     if not repair_completed and not failure_issues:
       failure_issues.append("repair pass interrupted before producing a verified summary")
     if guard_state.has_snapshot:
@@ -2490,6 +3382,32 @@ async def _finalize_post_repair(
             paired_summary = _qualify_unresolved_claims(
                 paired_summary, claims_restored
             )
+        restored_failed_hard = (
+            list(pre_rep.get("failed_hard") or [])
+            if isinstance(pre_rep, dict)
+            else []
+        )
+        if restored_failed_hard and is_final_round:
+          bullets = "\n".join(f"- {m}" for m in restored_failed_hard[:8])
+          readable_rest = [
+              p for p in (pre_repair_bundle.get("snapshot_paths") or target_paths)
+          ]
+          disk_rest = (
+              await engineering_guard.extract_readable_facts_summary(
+                  session, guard_state, readable_rest
+              )
+              if readable_rest
+              else ""
+          )
+          paired_summary = (
+              "Unresolved Hard Engineering Checks (restored pre-repair snapshot"
+              f" retains failing requirements):\n{bullets}"
+              + (
+                  f"\n\nCurrent Deliverable Snapshot:\n{disk_rest}"
+                  if disk_rest
+                  else ""
+              )
+          )
         session.final_message = paired_summary
         worker.append_user(
             "Notice: post-repair check failed "
@@ -2592,6 +3510,46 @@ async def _finalize_post_repair(
         candidate_summary, claims_after
     )
 
+  unresolved_hard = list(checks_after.get("failed_hard") or [])
+  if unresolved_hard:
+    bullets = "\n".join(f"- {m}" for m in unresolved_hard[:8])
+    passed_hard_ids = sorted({
+        str(c.get("id"))
+        for c in (checks_after.get("checks") or [])
+        if c.get("hard", True) and c.get("passed")
+    })
+    readable_now = [
+        item["path"]
+        for item in (audit_after.get("checked") or [])
+        if item.get("ok")
+    ]
+    disk_summary = (
+        await engineering_guard.extract_readable_facts_summary(
+            session, guard_state, readable_now
+        )
+        if readable_now
+        else ""
+    )
+    if is_final_round or (
+        pre_failed_ids is not None
+        and bool(post_failed_ids)
+        and post_failed_ids >= pre_failed_ids
+    ):
+      candidate_summary = (
+          "Unresolved Hard Engineering Checks (repair did not clear all"
+          f" mandatory requirements):\n{bullets}"
+          + (
+              f"\n\nVerified Passing Hard Checks: {', '.join(passed_hard_ids)}"
+              if passed_hard_ids
+              else ""
+          )
+          + (
+              f"\n\nCurrent Deliverable Snapshot:\n{disk_summary}"
+              if disk_summary
+              else ""
+          )
+      )
+
   session.final_message = candidate_summary
   return candidate_summary
 
@@ -2655,6 +3613,123 @@ async def _recover_or_disclose_failed_audit_on_low_time(
   return degraded
 
 
+async def _finalize_authoritative_summary(
+    session: taskbridge.Session,
+    worker: Agent,
+    guard_state: engineering_guard.GuardState,
+    summary: str,
+    *,
+    unverified_reason: str = "",
+    unresolved_bash_failures: list[str] | None = None,
+) -> str:
+  """Ensures final summary reflects current deliverable check status without contradictory claims."""
+  left = session.time_left()
+  can_exec = left is None or left >= 5
+  target_paths = _effective_target_paths(session, worker, guard_state)
+  audit_cur: dict[str, Any] | None = None
+  if guard_state.registered_checks and can_exec:
+    if target_paths:
+      audit_cur = (
+          await engineering_guard.audit_deliverables_direct(session, guard_state)
+          if _use_default_deliverables(guard_state, target_paths)
+          else await engineering_guard.audit_deliverables_direct(
+              session, guard_state, target_paths
+          )
+      )
+      cur_digs = dict(audit_cur.get("digests") or {})
+    else:
+      cur_digs = {}
+    rep = guard_state.last_check_report
+    rep_digs = dict(rep.get("digests") or {}) if isinstance(rep, dict) else {}
+    if rep is None or (cur_digs and rep_digs != cur_digs):
+      await engineering_guard.reverify_registered_checks(
+          session, guard_state, target_paths
+      )
+
+  rep_final = guard_state.last_check_report
+  active_failed: list[str] = list(
+      (rep_final.get("failed_hard") or []) if isinstance(rep_final, dict) else []
+  )
+  for b_fail in unresolved_bash_failures or ():
+    if b_fail not in active_failed:
+      active_failed.append(b_fail)
+
+  if active_failed:
+    if not summary.startswith("Unresolved Hard Engineering Checks"):
+      bullets = "\n".join(f"- {m}" for m in active_failed[:8])
+      passed_ids = sorted({
+          str(c.get("id"))
+          for c in ((rep_final or {}).get("checks") or [])
+          if c.get("hard", True) and c.get("passed")
+      })
+      disk_txt = ""
+      if can_exec and target_paths:
+        if audit_cur is None:
+          audit_cur = (
+              await engineering_guard.audit_deliverables_direct(
+                  session, guard_state
+              )
+              if _use_default_deliverables(guard_state, target_paths)
+              else await engineering_guard.audit_deliverables_direct(
+                  session, guard_state, target_paths
+              )
+          )
+        readable = [
+            it["path"] for it in (audit_cur.get("checked") or []) if it.get("ok")
+        ]
+        if readable:
+          disk_txt = await engineering_guard.extract_readable_facts_summary(
+              session, guard_state, readable
+          )
+      summary = (
+          f"Unresolved Hard Engineering Checks:\n{bullets}"
+          + (
+              f"\n\nVerified Passing Hard Checks: {', '.join(passed_ids)}"
+              if passed_ids
+              else ""
+          )
+          + (f"\n\nCurrent Deliverable Snapshot:\n{disk_txt}" if disk_txt else "")
+      )
+    session.final_message = summary
+    return summary
+
+  checks_ok = bool(
+      isinstance(rep_final, dict)
+      and rep_final.get("checks")
+      and rep_final.get("ok")
+  )
+  if unverified_reason and not checks_ok:
+    disk_txt = ""
+    if can_exec and target_paths:
+      if audit_cur is None:
+        audit_cur = (
+            await engineering_guard.audit_deliverables_direct(
+                session, guard_state
+            )
+            if _use_default_deliverables(guard_state, target_paths)
+            else await engineering_guard.audit_deliverables_direct(
+                session, guard_state, target_paths
+            )
+        )
+      readable = [
+          it["path"] for it in (audit_cur.get("checked") or []) if it.get("ok")
+      ]
+      if readable:
+        disk_txt = await engineering_guard.extract_readable_facts_summary(
+            session, guard_state, readable
+        )
+    summary = (
+        f"Verification Unconfirmed ({unverified_reason})."
+        + (f"\n\nCurrent Deliverable Snapshot:\n{disk_txt}" if disk_txt else "")
+    )
+    session.final_message = summary
+    return summary
+
+  if summary:
+    session.final_message = summary
+  return summary or session.final_message
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Worker + Claim Reconciliation + Blind Verifier + Paired Rollback loop."""
   print(
@@ -2666,8 +3741,32 @@ async def solve(session: taskbridge.Session) -> str:
       session_id=str(session.task.get("session") or "default"),
       workdir=session.workdir,
   )
-  worker = Agent(session, guard_state=guard_state, read_only=False)
-  summary = await worker.run()
+  budget = CostBudgetTracker.from_env(MODEL)
+  is_fast_path = "do not create any other files" in session.instruction.lower()
+  workspace_recon = (
+      await engineering_guard.collect_workspace_recon(session, guard_state)
+      if (not is_fast_path and MAX_VERIFY_ROUNDS > 0)
+      else ""
+  )
+  try:
+    worker = Agent(
+        session,
+        guard_state=guard_state,
+        read_only=False,
+        budget=budget,
+        phase="worker",
+    )
+  except TypeError:
+    worker = Agent(session, guard_state=guard_state, read_only=False)
+  worker_turn_cap = (
+      WORKER_MAX_TURNS if (not is_fast_path and WORKER_MAX_TURNS > 0) else None
+  )
+  try:
+    summary = await worker.run(
+        max_turns=worker_turn_cap, workspace_recon=workspace_recon
+    )
+  except TypeError:
+    summary = await worker.run()
   if summary:
     session.final_message = summary
   else:
@@ -2747,7 +3846,7 @@ async def solve(session: taskbridge.Session) -> str:
                 max_turns=REPAIR_MAX_TURNS,
                 update_final=False,
             )
-          except (OutOfTime, CutOff, openai.OpenAIError, StreamCut):
+          except (OutOfTime, CutOff, openai.OpenAIError, StreamCut, BudgetExhausted):
             repaired = ""
           finally:
             guard_state.in_repair = False
@@ -2765,8 +3864,14 @@ async def solve(session: taskbridge.Session) -> str:
         else:
           summary = _qualify_unresolved_claims(summary, claims)
           session.final_message = summary
+    if not is_fast_path:
+      summary = await _finalize_authoritative_summary(
+          session, worker, guard_state, summary
+      )
     return summary or session.final_message
 
+  unverified_exit_reason = ""
+  unresolved_bash_failures: list[str] = []
   min_verify_time = max(240.0, worker.finish_margin * 2.5)
   for round_idx in range(1, MAX_VERIFY_ROUNDS + 1):
     left = session.time_left()
@@ -2843,12 +3948,27 @@ async def solve(session: taskbridge.Session) -> str:
         f" claims_ok={claims_ok}"
     )
 
-    verifier = Agent(
-        session,
-        guard_state=guard_state,
-        read_only=True,
-        shared_mcp=worker.mcp,
-    )
+    if budget.enabled and budget.unknown_usage:
+      await session.log(
+          f"[verify] stopping before round {round_idx}: missing usage under strict cost guard"
+      )
+      break
+    try:
+      verifier = Agent(
+          session,
+          guard_state=guard_state,
+          read_only=True,
+          shared_mcp=worker.mcp,
+          budget=budget,
+          phase="verify",
+      )
+    except TypeError:
+      verifier = Agent(
+          session,
+          guard_state=guard_state,
+          read_only=True,
+          shared_mcp=worker.mcp,
+      )
     verifier.inherit_transport(worker)
     verify_prompt = _build_verifier_prompt(
         session,
@@ -2858,19 +3978,23 @@ async def solve(session: taskbridge.Session) -> str:
         claims,
         worker.written_files,
         round_idx,
+        workspace_recon=workspace_recon,
     )
+    guard_state.in_verify = True
     try:
       verdict_text = await verifier.run_verifier(
           verify_prompt, max_turns=VERIFY_MAX_TURNS
       )
       worker.inherit_transport(verifier)
       verdict_status = parse_verifier_verdict_status(verdict_text)
-    except (OutOfTime, CutOff, openai.OpenAIError, StreamCut) as exc:
+    except (OutOfTime, CutOff, openai.OpenAIError, StreamCut, BudgetExhausted) as exc:
       await session.log(
           f"[verify round {round_idx}] verifier call failed ({str(exc)[:200]})"
       )
       verdict_text = ""
       verdict_status = "indeterminate"
+    finally:
+      guard_state.in_verify = False
 
     late_changed = False
     post_target_paths = _effective_target_paths(session, worker, guard_state)
@@ -2906,6 +4030,71 @@ async def solve(session: taskbridge.Session) -> str:
             f"[verify round {round_idx}] deliverable change detected during"
             f" verification (audit_ok={audit_ok}, claims_ok={claims_ok})"
         )
+
+    check_report = guard_state.last_check_report
+    if guard_state.registered_checks:
+      cur_digests = dict(audit.get("digests") or {})
+      rep_digests = (
+          dict(check_report.get("digests") or {})
+          if isinstance(check_report, dict)
+          else {}
+      )
+      if check_report is None or late_changed or (cur_digests and rep_digests != cur_digests):
+        check_report = await engineering_guard.reverify_registered_checks(
+            session, guard_state, target_paths
+        )
+    checks_certified_ok = bool(
+        isinstance(check_report, dict)
+        and check_report.get("checks")
+        and check_report.get("ok")
+    )
+    v_failed_bash = dict(getattr(verifier, "failed_bash_checks", {}) or {})
+    if not v_failed_bash and getattr(verifier, "failed_bash_check", ""):
+      v_failed_bash[
+          str(getattr(verifier, "failed_bash_cmd", "") or "verifier_script")
+      ] = str(getattr(verifier, "failed_bash_check", ""))
+
+    if isinstance(check_report, dict) and check_report.get("failed_hard"):
+      failed_lines = "\n".join(
+          f"- {msg}" for msg in (check_report.get("failed_hard") or [])[:6]
+      )
+      verdict_status = "fail"
+      verdict_text = (
+          f"Independent engineering checks failed:\n{failed_lines}"
+          + (f"\n\n{verdict_text}" if verdict_text else "")
+      )
+    elif v_failed_bash:
+      bash_lines = [
+          f"verifier_script: {out.replace(chr(10), ': ')[:180]}"
+          for out in v_failed_bash.values()
+      ]
+      unresolved_bash_failures = bash_lines
+      verdict_status = "fail"
+      verdict_text = "Verifier script exited non-zero:\n" + "\n".join(
+          f"- {line}" for line in bash_lines[:4]
+      )
+    elif verdict_status == "pass" and (
+        getattr(verifier, "unverified_pass", False)
+        or (
+            not hasattr(type(verifier), "run_verifier")
+            or (
+                type(verifier) is Agent
+                and getattr(verifier, "exec_check_calls", 0) == 0
+                and not checks_certified_ok
+            )
+        )
+        or (getattr(verifier, "truncated_at_limit", False) and not checks_certified_ok)
+    ):
+      await session.log(
+          f"[verify round {round_idx}] downgraded unverified/truncated PASS"
+          " without passing measured engineering checks to INDETERMINATE"
+      )
+      verdict_status = "indeterminate"
+      err_note = getattr(verifier, "failed_check_error", "")
+      unverified_exit_reason = (
+          "verifier emitted PASS without completing a valid measured engineering"
+          f" check{f': {err_note}' if err_note else ''}"
+      )
 
     if (
         not late_changed
@@ -3004,7 +4193,7 @@ async def solve(session: taskbridge.Session) -> str:
           max_turns=REPAIR_MAX_TURNS,
           update_final=False,
       )
-    except (OutOfTime, CutOff, openai.OpenAIError, StreamCut):
+    except (OutOfTime, CutOff, openai.OpenAIError, StreamCut, BudgetExhausted):
       repaired = ""
     finally:
       guard_state.in_repair = False
@@ -3019,8 +4208,29 @@ async def solve(session: taskbridge.Session) -> str:
         f"verify round {round_idx}",
         is_final_round=(round_idx == MAX_VERIFY_ROUNDS),
         repair_completed=done_ok,
+        failed_verifier_cmd=getattr(verifier, "failed_bash_cmd", ""),
+        failed_verifier_cmds=list(v_failed_bash.keys()),
     )
+    if summary.startswith("Unresolved Hard Engineering Checks"):
+      unresolved_bash_failures = []
+    elif v_failed_bash and done_ok:
+      remaining_bash: list[str] = []
+      for vcmd, orig_err in v_failed_bash.items():
+        chk_res = await session.exec(vcmd)
+        if chk_res.get("exit_code"):
+          out_t = str(chk_res.get("output") or orig_err).replace("\n", ": ")[:180]
+          remaining_bash.append(f"verifier_script: {out_t}")
+      unresolved_bash_failures = remaining_bash
 
+  if not is_fast_path:
+    summary = await _finalize_authoritative_summary(
+        session,
+        worker,
+        guard_state,
+        summary,
+        unverified_reason=unverified_exit_reason,
+        unresolved_bash_failures=unresolved_bash_failures,
+    )
   return summary or session.final_message
 
 

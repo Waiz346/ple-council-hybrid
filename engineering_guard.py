@@ -5,12 +5,19 @@ from __future__ import annotations
 import ast
 import base64
 import copy
+import hashlib
 import inspect
+import io
 import json
+import lzma
 import math
 import os
+import pathlib
 import posixpath
 import re
+import tempfile
+import tokenize
+import uuid
 import zlib
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -29,6 +36,7 @@ class GuardState:
     has_snapshot: bool = False
     snapshot_paths: list[str] = field(default_factory=list)
     snapshot_digests: dict[str, str] = field(default_factory=dict)
+    in_verify: bool = False
     in_repair: bool = False
     has_repair_candidate: bool = False
     repair_candidate_paths: list[str] = field(default_factory=list)
@@ -37,6 +45,8 @@ class GuardState:
     fact_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_audit: dict[str, Any] | None = None
     last_reconcile: dict[str, Any] | None = None
+    registered_checks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    last_check_report: dict[str, Any] | None = None
     irreversible_mcp_calls: list[str] = field(default_factory=list)
 
 
@@ -185,9 +195,49 @@ GUARD_TOOL_SPECS: list[dict[str, Any]] = [
 ]
 _GUARD_NAMES = frozenset(tool["function"]["name"] for tool in GUARD_TOOL_SPECS)
 
+ENGINEERING_CHECK_TOOL_SPECS: list[dict[str, Any]] = [
+    _tool(
+        "run_engineering_checks",
+        (
+            "Execute and register independent numerical/geometric verification checks"
+            " against current files on disk. Supply builtin_checks (each object has"
+            " 'kind' in ['network_2d_connectivity' (source_segments, target_segments,"
+            " max_gap), 'polyline_polygon_exclusion' (polylines, exclusion_polygons,"
+            " allow_boundary_touch), 'solid_3d_clash_and_joints' (segments,"
+            " joint_face_tol, cross_service_clearance), 'point_to_network_reach_coverage'"
+            " (segments, reach, min_coverage, groups, services, mandatory_targets),"
+            " 'schedule_and_envelope_agreement' (scenarios, schedule_values,"
+            " reported_governing, direction), 'equipment_inventory_reconciliation'"
+            " (source_counts, modeled_counts)] plus optional 'data_path' JSON file"
+            " to re-read live deliverables on re-verification), OR python_code /"
+            " script_path reading current files and appending dicts to CHECKS:"
+            " CHECKS.append({'id': 'c1', 'passed': True, 'hard': True, 'actual': 0.0,"
+            " 'limit': 0.5, 'detail': 'gap=0.0 m'}) where 'passed' MUST be a Python bool."
+        ),
+        {
+            "paths": _PATHS,
+            "builtin_checks": {
+                "type": "array",
+                "items": {"type": "object"},
+            },
+            "python_code": {"type": "string"},
+            "script_path": {"type": "string"},
+            "check_id": {"type": "string"},
+            "replace": {"type": "boolean"},
+        },
+    ),
+]
+_ENGINEERING_CHECK_NAMES = frozenset(
+    tool["function"]["name"] for tool in ENGINEERING_CHECK_TOOL_SPECS
+)
+
 
 def is_guard_tool(name: str) -> bool:
     return name in _GUARD_NAMES
+
+
+def is_engineering_check_tool(name: str) -> bool:
+    return name in _ENGINEERING_CHECK_NAMES
 
 
 _IRREVERSIBLE = {
@@ -348,6 +398,8 @@ def capture_state_bundle(
         "decisions": copy.deepcopy(state.decisions),
         "snapshot_paths": list(state.snapshot_paths),
         "snapshot_digests": dict(state.snapshot_digests),
+        "registered_checks": copy.deepcopy(state.registered_checks),
+        "last_check_report": copy.deepcopy(state.last_check_report),
     }
     state.incumbent_bundle = bundle
     return bundle
@@ -385,6 +437,10 @@ async def apply_state_bundle(
         state.snapshot_paths = list(bundle["snapshot_paths"])
     if bundle.get("snapshot_digests"):
         state.snapshot_digests = dict(bundle["snapshot_digests"])
+    if "registered_checks" in bundle and isinstance(bundle["registered_checks"], dict):
+        state.registered_checks = copy.deepcopy(bundle["registered_checks"])
+    if "last_check_report" in bundle:
+        state.last_check_report = copy.deepcopy(bundle["last_check_report"])
     state.has_repair_candidate = False
     state.repair_candidate_paths = []
     state.repair_candidate_digests = {}
@@ -411,6 +467,12 @@ def _container_main(operation, payload):
 
     try:
         data = json.loads(payload)
+        if isinstance(data, dict) and data.get("payload_file"):
+            pf = Path(data["payload_file"])
+            try:
+                data = json.loads(pf.read_text(encoding="utf-8"))
+            finally:
+                pf.unlink(missing_ok=True)
         cwd = Path.cwd()
         targets = {}
         for name in data["paths"]:
@@ -422,6 +484,8 @@ def _container_main(operation, payload):
         if data["session_id"] is None:
             if "claims_spec" in data:
                 result = operation(targets, data["claims_spec"])
+            elif "check_spec" in data:
+                result = operation(targets, data["check_spec"], data["workdir"])
             else:
                 result = operation(targets)
         else:
@@ -1862,42 +1926,592 @@ def _extract_restored_facts(targets):
     return {"ok": True, "files": files_out}
 
 
+def _checks_main(op, payload):
+    import json
+    from pathlib import Path
+
+    try:
+        d = json.loads(payload)
+        if isinstance(d, dict) and d.get("payload_file"):
+            pf = Path(d["payload_file"])
+            try:
+                d = json.loads(pf.read_text("utf-8"))
+            finally:
+                pf.unlink(missing_ok=True)
+        w, c = d["workdir"], Path.cwd()
+        t = {n: (c / n[5:] if w == "/app" and n.startswith("/app/") else Path(n)) for n in d["paths"]}
+        r = op(t, d["check_spec"], w) if "check_spec" in d else op(t)
+    except Exception as e:  # noqa: BLE001
+        r = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+    print(json.dumps(r))
+
+
+def _run_checks_op(targets, check_spec, workdir):
+    import builtins as bi
+    import contextlib as cl
+    import hashlib as hl
+    import io
+    import itertools as it
+    import json
+    import math as m
+    import runpy
+    from pathlib import Path
+
+    P = it.pairwise
+
+    def fin(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and m.isfinite(v)
+
+    def mk(c, ok, a, lm, dt, hd=True):
+        if not isinstance(ok, bool):
+            dt, ok = f"non-boolean passed={ok!r}", False
+        return {"id": str(c), "passed": ok, "hard": bool(hd), "actual": a, "limit": lm, "detail": str(dt)}
+
+    def d2(p, a, b):
+        ux, uy, vx, vy = b[0] - a[0], b[1] - a[1], p[0] - a[0], p[1] - a[1]
+        dn = ux * ux + uy * uy
+        t = 0.0 if dn <= 1e-18 else max(0.0, min(1.0, (vx * ux + vy * uy) / dn))
+        return m.hypot(vx - ux * t, vy - uy * t)
+
+    def x2(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def i2(a, b, c, d, e=1e-9):
+        o1, o2, o3, o4 = x2(a, b, c), x2(a, b, d), x2(c, d, a), x2(c, d, b)
+        if ((o1 > e and o2 < -e) or (o1 < -e and o2 > e)) and ((o3 > e and o4 < -e) or (o3 < -e and o4 > e)):
+            return True
+        return any(abs(o) <= e and d2(p, u, w) <= e for o, p, u, w in ((o1, c, a, b), (o2, d, a, b), (o3, a, c, d), (o4, b, c, d)))
+
+    def sd2(a, b, c, d):
+        return 0.0 if i2(a, b, c, d) else min(d2(a, c, d), d2(b, c, d), d2(c, a, b), d2(d, a, b))
+
+    def pip(pt, rg, bt=1e-6):
+        if any(d2(pt, u, w) <= bt for u, w in P(rg)):
+            return False
+        x, y, ins = float(pt[0]), float(pt[1]), False
+        for (ux, uy), (wx, wy) in P(rg):
+            if (uy > y) != (wy > y) and x < ux + (wx - ux) * (y - uy) / (wy - uy):
+                ins = not ins
+        return ins
+
+    def s2(xs):
+        o = []
+        for z in xs or ():
+            ps = z["points"] if isinstance(z, dict) and "points" in z else z
+            if isinstance(ps, (list, tuple)) and len(ps) >= 2 and isinstance(ps[0], (list, tuple)) and len(ps[0]) >= 2 and fin(ps[0][0]):
+                for a, b in P(ps):
+                    o.append(([float(a[0]), float(a[1])], [float(b[0]), float(b[1])]))
+        return o
+
+    def check_network_2d(source_segments, target_segments, max_gap=1e-3, require_internal_connectivity=True, check_id="net2d"):
+        s, t, lm = s2(source_segments), s2(target_segments), float(max_gap)
+        if not s or not t:
+            return mk(check_id, False, None, lm, "missing source_segments or target_segments")
+        g = min(sd2(a, b, c, d) for a, b in t for c, d in s)
+        if require_internal_connectivity and len(t) > 1:
+            vs, rm = {0}, set(range(1, len(t)))
+            while rm:
+                bd, bj = min((sd2(*t[i], *t[j]), j) for i in vs for j in rm)
+                g = max(g, bd)
+                vs.add(bj)
+                rm.remove(bj)
+        return mk(check_id, bool(g <= lm + 1e-9), round(g, 6), lm, f"gap={g:.4f} vs {lm:.4f}")
+
+    def check_polygon_exclusion(polylines, exclusion_polygons, allow_boundary_touch=False, boundary_tol=1e-6, samples=16, check_id="poly2d"):
+        del samples
+        bad, hs, hp = [], False, False
+        for li, ln in enumerate(polylines or ()):
+            lid = ln.get("id", f"L{li}") if isinstance(ln, dict) else f"L{li}"
+            sgs = s2([ln.get("points", ln) if isinstance(ln, dict) else ln])
+            hs = hs or bool(sgs)
+            for pi, py in enumerate(exclusion_polygons or ()):
+                pid = py.get("id", f"P{pi}") if isinstance(py, dict) else f"P{pi}"
+                pl = list(py.get("polygon", py) if isinstance(py, dict) else py)
+                if len(pl) < 3:
+                    continue
+                hp, rg, hit = True, (pl if pl[0] == pl[-1] else pl + [pl[0]]), None
+                for a, b in sgs:
+                    ux, uy = b[0] - a[0], b[1] - a[1]
+                    dn, ts = ux * ux + uy * uy, [0.0, 1.0]
+                    for v, w in P(rg):
+                        wx, wy = w[0] - v[0], w[1] - v[1]
+                        cr = ux * wy - uy * wx
+                        if abs(cr) > 1e-12:
+                            t = ((v[0] - a[0]) * wy - (v[1] - a[1]) * wx) / cr
+                            u = ((v[0] - a[0]) * uy - (v[1] - a[1]) * ux) / cr
+                            if -1e-7 <= t <= 1 + 1e-7 and -1e-7 <= u <= 1 + 1e-7:
+                                ts.append(max(0.0, min(1.0, t)))
+                        if dn > 1e-18:
+                            for p0 in (v, w):
+                                if d2(p0, a, b) <= max(boundary_tol, 1e-7):
+                                    ts.append(max(0.0, min(1.0, ((p0[0] - a[0]) * ux + (p0[1] - a[1]) * uy) / dn)))
+                    ts = sorted(set(ts))
+                    qs = [a, b] + [[a[0] + ux * 0.5 * (t0 + t1), a[1] + uy * 0.5 * (t0 + t1)] for t0, t1 in P(ts) if t1 - t0 > 1e-8]
+                    hit = next((q for q in qs if pip(q, rg, boundary_tol)), None)
+                    if hit is None and not allow_boundary_touch and any(i2(a, b, v, w, boundary_tol) or d2(a, v, w) <= boundary_tol or d2(b, v, w) <= boundary_tol for v, w in P(rg)):
+                        hit = [a[0] + ux * ts[min(1, len(ts) - 1)], a[1] + uy * ts[min(1, len(ts) - 1)]]
+                    if hit is not None:
+                        bad.append(f"{lid}->{pid}@({hit[0]:.2f},{hit[1]:.2f})")
+                        break
+        if not hs or not hp:
+            return mk(check_id, False, None, 0, "missing polylines or exclusion_polygons")
+        return mk(check_id, not bad, len(bad), 0, "0 violations" if not bad else "; ".join(bad[:6]))
+
+    def check_solid_3d_clashes(segments, joint_face_tol=1e-3, cross_service_clearance=0.0, check_id="clash3d"):
+        sgs, bxs, bad = list(segments or ()), [], []
+        if not sgs:
+            return mk(check_id, False, None, 0, "missing segments")
+        for idx, g in enumerate(sgs):
+            if not isinstance(g, dict) or "start" not in g or "end" not in g:
+                return mk(check_id, False, None, 0, f"invalid segment {idx}")
+            s, e = [float(v) for v in g["start"]], [float(v) for v in g["end"]]
+            if len(s) != 3 or len(e) != 3 or m.dist(s, e) <= 1e-9:
+                return mk(check_id, False, None, 0, f"degenerate segment {g.get('id', idx)}")
+            has_d = "diameter" in g and fin(g["diameter"]) and float(g["diameter"]) > 0
+            has_wh = "width" in g and "height" in g and fin(g["width"]) and fin(g["height"]) and float(g["width"]) > 0 and float(g["height"]) > 0
+            if not (has_d or has_wh):
+                return mk(check_id, False, None, 0, f"missing solid dimensions on {g.get('id', idx)}")
+            hw = float(g["width"] if has_wh else g["diameter"]) / 2.0
+            hh = float(g["height"] if has_wh else g["diameter"]) / 2.0
+            dx, dy, dz = abs(e[0] - s[0]), abs(e[1] - s[1]), abs(e[2] - s[2])
+            px, py, pz = (hw, hh, 0.0) if (dz > max(dx, dy) and max(dx, dy) <= 1e-6) else ((0.0, hw, hh) if dx >= dy else (hw, 0.0, hh))
+            bxs.append(([min(s[0], e[0]) - px, min(s[1], e[1]) - py, min(s[2], e[2]) - pz], [max(s[0], e[0]) + px, max(s[1], e[1]) + py, max(s[2], e[2]) + pz]))
+        for i, si in enumerate(sgs):
+            vi, ci, (li, hi) = str(si.get("service", "d")), float(si.get("clearance", 0.0)), bxs[i]
+            for j in range(i + 1, len(sgs)):
+                sj = sgs[j]
+                sm = vi == str(sj.get("service", "d"))
+                rc = 0.0 if sm else max(float(cross_service_clearance), ci, float(sj.get("clearance", 0.0)))
+                ov = [min(hi[k], bxs[j][1][k]) - max(li[k], bxs[j][0][k]) + rc for k in range(3)]
+                if all(v > (float(joint_face_tol) if sm else 1e-6) for v in ov):
+                    bad.append(f"{si.get('id', i)} x {sj.get('id', j)} ({'same-service solid overlap' if sm else 'cross-service clash'}, pen={min(ov):.4f})")
+        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]))
+
+    def d3(p, a, b):
+        u, v = [b[k] - a[k] for k in range(3)], [p[k] - a[k] for k in range(3)]
+        dn = sum(x * x for x in u)
+        t = 0.0 if dn <= 1e-18 else max(0.0, min(1.0, sum(v[k] * u[k] for k in range(3)) / dn))
+        return m.sqrt(sum((v[k] - u[k] * t) ** 2 for k in range(3)))
+
+    def check_reach_coverage(segments, reach, min_coverage=0.80, groups=None, services=None, mandatory_targets=None, check_id="reach"):
+        by = {}
+        for s in segments or ():
+            by.setdefault(str(s.get("service", "d")), []).append(([float(v) for v in s["start"]], [float(v) for v in s["end"]]))
+        srvs, gr, mn, rl, clm = list(services or sorted(by)), dict(groups or {}), list(mandatory_targets or ()), float(reach), float(min_coverage)
+        if not by or not srvs or (not gr and not mn):
+            return mk(check_id, False, 0.0, clm, "missing routing segments or consumer targets")
+        bad, mc = [], 1.0
+        for gn, gps in sorted(gr.items()):
+            pts = [[float(v) for v in (p["point"] if isinstance(p, dict) else p)] for p in (gps or ())]
+            if not pts:
+                mc = 0.0
+                bad.append(f"empty {gn}")
+                continue
+            for sv in srvs:
+                ss = by.get(sv) or ()
+                cv = sum(1 for pt in pts if ss and min(d3(pt, a, b) for a, b in ss) <= rl + 1e-9) / float(len(pts))
+                mc = min(mc, cv)
+                if cv + 1e-9 < clm:
+                    bad.append(f"{gn}:{sv}={cv:.3f}<{clm:.3f}")
+        for tg in mn:
+            ss = by.get(str(tg.get("service", srvs[0]))) or ()
+            dt = min((d3([float(v) for v in tg["point"]], a, b) for a, b in ss), default=m.inf)
+            if dt > rl + 1e-9:
+                bad.append(f"unreached {tg.get('id', 'target')} ({dt:.3f})")
+        return mk(check_id, not bad, round(mc, 4), clm, "ok" if not bad else "; ".join(bad[:6]))
+
+    def check_schedule_envelope(scenarios, schedule_values=None, reported_governing=None, direction="max", rel_tol=1e-3, abs_tol=1e-6, check_id="sched"):
+        sc = dict(scenarios or {})
+        has_sv = schedule_values is not None
+        svd = dict(schedule_values or {})
+        rg = reported_governing if isinstance(reported_governing, dict) else {}
+        gm = str(rg.get("metric") or "")
+        if not sc or any(not isinstance(v, dict) or not v for v in sc.values()) or (not has_sv and not gm):
+            return mk(check_id, False, None, 0, "missing scenarios or schedule")
+        bad, rt, at = [], float(rel_tol), float(abs_tol)
+        if has_sv:
+            rks = set().union(*(v.keys() for v in svd.values() if isinstance(v, dict)))
+            if not svd or not rks:
+                return mk(check_id, False, None, 0, "empty schedule rows")
+            for sn in sorted(set(sc) | set(svd)):
+                rv = svd.get(sn)
+                if sn not in sc or not isinstance(rv, dict) or not rv or not (rks <= set(rv)):
+                    bad.append(f"incomplete {sn}")
+                    continue
+                for k in sorted(rks):
+                    if k not in sc[sn] or not fin(sc[sn][k]) or not fin(rv[k]) or not m.isclose(float(sc[sn][k]), float(rv[k]), rel_tol=rt, abs_tol=at):
+                        bad.append(f"{sn}.{k}")
+        if gm:
+            prs = [(sn, float(v[gm])) for sn, v in sc.items() if gm in v and fin(v[gm])]
+            if len(prs) < len(sc):
+                bad.append(f"missing {gm}")
+            else:
+                ts, tv = (min if str(direction).lower() == "min" else max)(prs, key=lambda z: z[1])
+                if "value" in rg and (not fin(rg["value"]) or not m.isclose(tv, float(rg["value"]), rel_tol=rt, abs_tol=at)):
+                    bad.append(f"gov!={tv:.4g}")
+                if rg.get("scenario") and not m.isclose(tv, dict(prs).get(str(rg["scenario"]), m.nan), rel_tol=rt, abs_tol=at):
+                    bad.append(f"case!={ts}")
+        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]))
+
+    def check_inventory(source_counts, modeled_counts, check_id="inv"):
+        s, md = dict(source_counts or {}), dict(modeled_counts or {})
+        if not s:
+            return mk(check_id, False, None, 0, "missing source_counts")
+        bad = [f"{k}:{md.get(k, 0)}!={s.get(k, 0)}" for k in sorted(set(s) | set(md)) if md.get(k, 0) != s.get(k, 0)]
+        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]))
+
+    def rp(sp):
+        c = Path.cwd()
+        return (c / sp[5:]) if (workdir == "/app" and sp.startswith("/app/")) else (Path(sp) if Path(sp).is_absolute() else (c / sp))
+
+    def ht(p):
+        if p.is_dir():
+            rr, h = p.resolve(), hl.sha256()
+            for f in sorted(p.rglob("*"), key=lambda z: z.relative_to(p).as_posix()):
+                if not any(q.startswith(".") or q == "__pycache__" for q in f.relative_to(p).parts) and f.is_file() and f.resolve().is_relative_to(rr):
+                    h.update(f"{f.relative_to(p).as_posix()}\0{f.stat().st_size}\0{hl.sha256(f.read_bytes()).hexdigest()}\n".encode())
+            return h.hexdigest()
+        return hl.sha256(p.read_bytes()).hexdigest() if p.is_file() else "missing"
+
+    dg = {k: ht(p) for k, p in targets.items()}
+    ex_roots = [p.resolve() for p in targets.values() if p.exists()]
+    lcl = locals()
+    fns = (
+        ("network_2d_connectivity", "check_network_2d"),
+        ("polyline_polygon_exclusion", "check_polygon_exclusion"),
+        ("solid_3d_clash_and_joints", "check_solid_3d_clashes"),
+        ("point_to_network_reach_coverage", "check_reach_coverage"),
+        ("schedule_and_envelope_agreement", "check_schedule_envelope"),
+        ("equipment_inventory_reconciliation", "check_inventory"),
+    )
+    ks = {k: lcl[n] for k, n in fns if n in lcl}
+    hs = {n: lcl[n] for _, n in fns if n in lcl}
+    out, seen_fail_ids = [], set()
+    for ent in check_spec.get("entries") or ():
+        c0, rd0 = str(ent.get("check_id") or "custom"), ent.get("registered_digests")
+        for bi_i, b in enumerate(ent.get("builtin_checks") or ()):
+            if not isinstance(b, dict):
+                out.append(mk(f"{c0}_{bi_i}", False, None, None, "non-object check"))
+                continue
+            bc = str(b.get("check_id") or b.get("id") or f"{c0}_{bi_i}")
+            brd = b.get("_reg_digests") if isinstance(b.get("_reg_digests"), dict) else (rd0 if isinstance(rd0, dict) else None)
+            bstl = b.get("_is_static_literal", not bool(b.get("data_path")))
+            if bstl and brd and dg != brd:
+                out.append(mk(bc, False, None, None, "stale static literal check invalidated after deliverable change; re-read current files", b.get("hard", True)))
+                continue
+            fn = ks.get(str(b.get("kind") or b.get("type") or ""))
+            if fn is None:
+                out.append(mk(bc, False, None, None, "unknown kind", b.get("hard", True)))
+                continue
+            mg = dict(b)
+            if b.get("data_path"):
+                try:
+                    ld = json.loads(rp(str(b["data_path"])).read_text("utf-8"))
+                    if isinstance(ld, dict):
+                        for dk, dv in ld.items():
+                            mg.setdefault(dk, dv)
+                except Exception as e:  # noqa: BLE001
+                    out.append(mk(bc, False, None, None, f"data_path error: {e}", b.get("hard", True)))
+                    continue
+            kw = {k: v for k, v in mg.items() if k not in ("kind", "type", "hard", "id", "data_path", "_reg_digests", "_is_static_literal")}
+            kw.setdefault("check_id", bc)
+            try:
+                r = fn(**kw)
+            except Exception as e:  # noqa: BLE001
+                r = mk(bc, False, None, None, f"{type(e).__name__}: {e}")
+            if "hard" in b:
+                r["hard"] = bool(b["hard"])
+            out.append(r)
+        cd, sp = str(ent.get("python_code") or "").strip(), str(ent.get("script_path") or "").strip()
+        if cd or sp:
+            bf, touched = io.StringIO(), []
+            orig_open, orig_iopen, orig_popen = bi.open, io.open, Path.open
+
+            def _trk(fp, _t=touched):
+                with cl.suppress(OSError, TypeError, ValueError):
+                    rp0 = Path(fp).resolve()
+                    if any(rp0 == rt or rp0.is_relative_to(rt) for rt in ex_roots):
+                        _t.append(str(rp0))
+
+            def _wopen(file, *a, _fn=orig_open, _tk=_trk, **k):
+                _tk(file)
+                return _fn(file, *a, **k)
+
+            def _wpopen(self_p, *a, _fn=orig_popen, _tk=_trk, **k):
+                _tk(self_p)
+                return _fn(self_p, *a, **k)
+
+            ns = {"__name__": "__ple_check__", "CHECKS": [], "ple_checks": type("P", (), {k: staticmethod(v) for k, v in hs.items()}), **hs}
+            try:
+                bi.open, io.open, Path.open = _wopen, _wopen, _wpopen
+                with cl.redirect_stdout(bf):
+                    if cd:
+                        exec(compile(cd, "<chk>", "exec"), ns)  # noqa: S102
+                    else:
+                        _trk(rp(sp))
+                        ns.update(runpy.run_path(str(rp(sp)), init_globals=ns, run_name="__main__"))
+            except Exception as e:  # noqa: BLE001
+                out.append(mk(c0, False, None, None, f"{type(e).__name__}: {e}"))
+                continue
+            finally:
+                bi.open, io.open, Path.open = orig_open, orig_iopen, orig_popen
+            col, tx = list(ns.get("CHECKS") or ()), bf.getvalue().strip()
+            if not col and tx:
+                with cl.suppress(ValueError):
+                    pr = json.loads(tx.splitlines()[-1].strip())
+                    col = pr["checks"] if (isinstance(pr, dict) and isinstance(pr.get("checks"), list)) else (pr if isinstance(pr, list) else ([pr] if isinstance(pr, dict) and "passed" in pr else []))
+            if not col:
+                out.append(mk(c0, False, None, None, f"no structured CHECKS entry emitted{': ' + tx[-140:] if tx else ''}"))
+            else:
+                for ki, co in enumerate(col):
+                    if not isinstance(co, dict):
+                        out.append(mk(f"{c0}_{ki}", False, None, None, "non-dict CHECKS entry"))
+                        continue
+                    raw_id = str(co.get("id") or co.get("check_id") or "").strip()
+                    cid_use = raw_id or f"{c0}_{ki}"
+                    ok_v, act_v, lim_v = co.get("passed"), co.get("actual"), co.get("limit")
+                    if not raw_id or not isinstance(ok_v, bool) or not fin(act_v) or not fin(lim_v):
+                        det_bad = f"non-boolean passed={ok_v!r}" if not isinstance(ok_v, bool) else "incomplete check evidence: requires id, bool passed, and finite numeric actual and limit"
+                        out.append(mk(cid_use, False, act_v, lim_v, det_bad, co.get("hard", True)))
+                    elif ex_roots and not touched:
+                        out.append(mk(cid_use, False, act_v, lim_v, "custom check did not read any current deliverable file", co.get("hard", True)))
+                    else:
+                        out.append(mk(cid_use, ok_v, act_v, lim_v, co.get("detail") or "", co.get("hard", True)))
+    for idx_c, item_c in enumerate(out):
+        if item_c.get("hard", True) and not item_c.get("passed"):
+            seen_fail_ids.add(item_c["id"])
+        elif item_c["id"] in seen_fail_ids:
+            item_c["id"] = f"{item_c['id']}__dup_{idx_c}"
+    fh = [f"{c['id']}: {c['detail']}" for c in out if c.get("hard", True) and not c.get("passed")]
+    return {"ok": not fh and bool(out), "digests": dg, "checks": out, "failed_hard": fh}
+
+
+def _workspace_recon_op(_targets):
+    import importlib.util
+    import struct
+    from pathlib import Path
+
+    def img_dims(p):
+        try:
+            head = p.open("rb").read(4096)
+        except OSError:
+            return ""
+        if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24 and head[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", head[16:24])
+            return f"{w}x{h}px"
+        if head.startswith(b"\xff\xd8\xff"):
+            idx = 2
+            while idx + 9 < len(head):
+                if head[idx] != 0xFF:
+                    idx += 1
+                    continue
+                marker = head[idx + 1]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    h, w = struct.unpack(">HH", head[idx + 5 : idx + 9])
+                    return f"{w}x{h}px"
+                if marker in (0xD8, 0xD9) or idx + 4 > len(head):
+                    break
+                seg_len = struct.unpack(">H", head[idx + 2 : idx + 4])[0]
+                idx += 2 + max(2, seg_len)
+        return ""
+
+    cwd = Path.cwd()
+    files = []
+    images = []
+    for p in sorted(cwd.rglob("*"), key=lambda x: x.relative_to(cwd).as_posix()):
+        rel_parts = p.relative_to(cwd).parts
+        if len(rel_parts) > 5 or any(pt.startswith(".") or pt in ("__pycache__", "node_modules", ".venv") for pt in rel_parts):
+            continue
+        if not p.is_file():
+            continue
+        rel = p.relative_to(cwd).as_posix()
+        sz = p.stat().st_size
+        suf = p.suffix.lower()
+        dim = img_dims(p) if suf in (".png", ".jpg", ".jpeg", ".webp", ".gif") else ""
+        entry = f"{rel} ({sz} B{', ' + dim if dim else ''})"
+        if len(files) < 48:
+            files.append(entry)
+        if suf in (".png", ".jpg", ".jpeg", ".webp", ".gif") and len(images) < 24:
+            images.append(f"{rel}{f' [{dim}]' if dim else ''}")
+
+    pkgs = [
+        mod
+        for mod in (
+            "numpy",
+            "scipy",
+            "pandas",
+            "openpyxl",
+            "pypdf",
+            "pymupdf",
+            "docx",
+            "pptx",
+            "reportlab",
+            "ifcopenshell",
+            "ezdxf",
+            "shapely",
+            "trimesh",
+            "PIL",
+            "cv2",
+        )
+        if importlib.util.find_spec(mod) is not None
+    ]
+    return {"ok": True, "files": files, "images": images, "packages": pkgs}
+
+
 _COMPACT_SRC_CACHE: dict[Any, str] = {}
+_CHECK_KIND_TO_HELPERS: dict[str, set[str]] = {
+    "network_2d_connectivity": {"check_network_2d", "s2", "sd2", "i2", "x2", "d2"},
+    "polyline_polygon_exclusion": {"check_polygon_exclusion", "s2", "pip", "i2", "x2", "d2"},
+    "solid_3d_clash_and_joints": {"check_solid_3d_clashes"},
+    "point_to_network_reach_coverage": {"check_reach_coverage", "d3"},
+    "schedule_and_envelope_agreement": {"check_schedule_envelope"},
+    "equipment_inventory_reconciliation": {"check_inventory"},
+}
+_PRUNABLE_CHECK_HELPERS = frozenset().union(*_CHECK_KIND_TO_HELPERS.values())
 
 
-def _compact_fn_source(fn: Any) -> str:
-    cached = _COMPACT_SRC_CACHE.get(fn)
+def _minify_python_tokens(src: str) -> str:
+    """Strips optional horizontal whitespace while preserving Python AST semantics."""
+    toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    out: list[str] = []
+    ind = 0
+    at_bol = True
+    prev_val = ""
+    prev_type = -1
+    for tok_type, tok_str, _, _, _ in toks:
+        if tok_type in (tokenize.COMMENT, tokenize.ENCODING, tokenize.ENDMARKER):
+            continue
+        if tok_type == tokenize.INDENT:
+            ind += 1
+            continue
+        if tok_type == tokenize.DEDENT:
+            ind = max(0, ind - 1)
+            continue
+        if tok_type in (tokenize.NEWLINE, tokenize.NL):
+            if not at_bol:
+                out.append("\n")
+                at_bol = True
+            prev_val = ""
+            prev_type = tok_type
+            continue
+        if at_bol:
+            if ind:
+                out.append(" " * ind)
+            at_bol = False
+        else:
+            p_alnum = bool(prev_val) and (prev_val[-1].isalnum() or prev_val[-1] == "_")
+            c_alnum = bool(tok_str) and (tok_str[0].isalnum() or tok_str[0] == "_")
+            if (
+                (p_alnum and c_alnum)
+                or (prev_type == tokenize.NUMBER and tok_str[:1] in (".", "e", "E"))
+                or (prev_val in ("+", "-") and tok_str == prev_val)
+            ):
+                out.append(" ")
+        out.append(tok_str)
+        prev_val = tok_str
+        prev_type = tok_type
+    return "".join(out)
+
+
+def _compact_fn_source(fn: Any, keep_helpers: frozenset[str] | None = None) -> str:
+    key = (fn, keep_helpers)
+    cached = _COMPACT_SRC_CACHE.get(key)
     if cached is None:
-        unparsed = ast.unparse(ast.parse(inspect.getsource(fn)))
-        cached = re.sub(
+        tree = ast.parse(inspect.getsource(fn))
+        if keep_helpers is not None and tree.body and isinstance(tree.body[0], ast.FunctionDef):
+            fn_node = tree.body[0]
+            fn_node.body = [
+                stmt
+                for stmt in fn_node.body
+                if not (
+                    isinstance(stmt, ast.FunctionDef)
+                    and stmt.name in _PRUNABLE_CHECK_HELPERS
+                    and stmt.name not in keep_helpers
+                )
+            ]
+        unparsed = ast.unparse(tree)
+        shrunk = re.sub(
             r"(?m)^( +)", lambda m: " " * (len(m.group(1)) // 4), unparsed
         )
-        _COMPACT_SRC_CACHE[fn] = cached
+        cached = _minify_python_tokens(shrunk)
+        ast.parse(cached)
+        _COMPACT_SRC_CACHE[key] = cached
     return cached
 
 
+def _needed_check_helpers(payload: str) -> frozenset[str] | None:
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("payload_file"):
+        return None
+    spec = data.get("check_spec")
+    if not isinstance(spec, dict):
+        return None
+    entries = spec.get("entries") or ()
+    needed: set[str] = set()
+    helper_map = {
+        "check_network_2d": _CHECK_KIND_TO_HELPERS["network_2d_connectivity"],
+        "check_polygon_exclusion": _CHECK_KIND_TO_HELPERS["polyline_polygon_exclusion"],
+        "check_solid_3d_clashes": _CHECK_KIND_TO_HELPERS["solid_3d_clash_and_joints"],
+        "check_reach_coverage": _CHECK_KIND_TO_HELPERS["point_to_network_reach_coverage"],
+        "check_schedule_envelope": _CHECK_KIND_TO_HELPERS["schedule_and_envelope_agreement"],
+        "check_inventory": _CHECK_KIND_TO_HELPERS["equipment_inventory_reconciliation"],
+    }
+    for ent in entries:
+        if not isinstance(ent, dict):
+            return None
+        if str(ent.get("script_path") or "").strip():
+            return None
+        py_code = str(ent.get("python_code") or "").strip()
+        if py_code:
+            if any(tok in py_code for tok in ("getattr", "globals", "__dict__")):
+                return None
+            for hname, hset in helper_map.items():
+                if hname in py_code:
+                    needed |= hset
+        for b in ent.get("builtin_checks") or ():
+            if not isinstance(b, dict):
+                continue
+            kind = str(b.get("kind") or b.get("type") or "")
+            if kind in _CHECK_KIND_TO_HELPERS:
+                needed |= _CHECK_KIND_TO_HELPERS[kind]
+    return frozenset(needed)
+
+
 def _build_remote_python_cmd(operation: Any, payload: str) -> str:
+    runner = _checks_main if operation in (_run_checks_op, _workspace_recon_op) else _container_main
+    keep = _needed_check_helpers(payload) if operation is _run_checks_op else None
     source = (
-        _compact_fn_source(operation)
+        _compact_fn_source(operation, keep_helpers=keep)
         + "\n"
-        + _compact_fn_source(_container_main)
-        + f"\n_container_main({operation.__name__},{payload!r})"
+        + _compact_fn_source(runner)
+        + f"\n{runner.__name__}({operation.__name__},{payload!r})"
     ).encode("utf-8")
     # Compress large operations with a single ASCII base64 layer to stay well
     # under Windows cmd.exe's 8,191-character command-line ceiling.
     if len(source) > 3000:
-        packed = base64.b64encode(zlib.compress(source, level=9)).decode("ascii")
-        return (
+        z_packed = base64.b64encode(zlib.compress(source, level=9, wbits=-15)).decode("ascii")
+        z_cmd = (
             '-c "import base64,zlib;'
-            f" exec(zlib.decompress(base64.b64decode('{packed}')).decode('utf-8'))\""
+            f" exec(zlib.decompress(base64.b64decode('{z_packed}'),-15).decode())\""
         )
+        l_packed = base64.b64encode(
+            lzma.compress(source, format=lzma.FORMAT_ALONE, preset=9)
+        ).decode("ascii")
+        l_cmd = (
+            '-c "import base64,lzma;'
+            f" exec(lzma.decompress(base64.b64decode('{l_packed}')).decode())\""
+        )
+        return l_cmd if len(l_cmd) < len(z_cmd) else z_cmd
     encoded = base64.b64encode(source).decode("ascii")
     return f'''-c "import base64; exec(base64.b64decode('{encoded}').decode('utf-8'))"'''
 
 
 async def _execute(session: Any, state: GuardState, operation: Any, paths: Any = (), **fields: Any) -> dict[str, Any]:
     """Send one standalone operation. Read-only inspections need no scratch directory."""
-    read_only_ops = (_audit, _inspect_claims, _extract_restored_facts)
+    read_only_ops = (_audit, _inspect_claims, _extract_restored_facts, _run_checks_op, _workspace_recon_op)
     payload = json.dumps(
         {
             "session_id": None if operation in read_only_ops else state.session_id,
@@ -1907,6 +2521,36 @@ async def _execute(session: Any, state: GuardState, operation: Any, paths: Any =
         }
     )
     command = _build_remote_python_cmd(operation, payload)
+    if len("python3 " + command) >= 6200 and hasattr(session, "write_file"):
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]", "_", state.session_id or "tmp")
+        staged_name = f"ple_payload_{safe_sid}_{uuid.uuid4().hex[:8]}.json"
+        staged_path = (
+            f"/tmp/{staged_name}"
+            if state.workdir.startswith("/")
+            else str(pathlib.Path(tempfile.gettempdir()) / staged_name)
+        )
+        runner = _checks_main if operation in (_run_checks_op, _workspace_recon_op) else _container_main
+        full_src = (
+            _compact_fn_source(operation)
+            + "\n"
+            + _compact_fn_source(runner)
+            + f"\n{runner.__name__}({operation.__name__},_PLE_BUNDLE['payload'])"
+        )
+        bundle_json = json.dumps({"code": full_src, "payload": payload})
+        try:
+            await session.write_file(staged_path, bundle_json)
+            stub = (
+                "import json,pathlib,tempfile;"
+                f"_p=pathlib.Path({staged_path!r});"
+                "_p=_p if _p.exists() else pathlib.Path(tempfile.gettempdir())/_p.name;"
+                "_PLE_BUNDLE=json.loads(_p.read_text('utf-8'));"
+                "_p.unlink(missing_ok=True);"
+                "exec(_PLE_BUNDLE['code'])"
+            ).encode()
+            b64_stub = base64.b64encode(stub).decode("ascii")
+            command = f'''-c "import base64; exec(base64.b64decode('{b64_stub}').decode('utf-8'))"'''
+        except Exception as exc:  # noqa: BLE001
+            staged_path = str(exc)[:0]
     response = await session.exec("python3 " + command)
     if response.get("exit_code") in (127, 9009):
         response = await session.exec("python " + command)
@@ -3601,6 +4245,162 @@ async def _upsert(session: Any, state: GuardState, args: dict[str, Any]) -> dict
     return result
 
 
+async def collect_workspace_recon(session: Any, state: GuardState) -> str:
+    """Collects a zero-token workspace file, drawing-sheet, and Python package summary."""
+    if not hasattr(session, "exec"):
+        return ""
+    res = await _execute(session, state, _workspace_recon_op)
+    if not res.get("ok"):
+        return ""
+    lines: list[str] = []
+    files = res.get("files") or []
+    images = res.get("images") or []
+    pkgs = res.get("packages") or []
+    if files:
+        lines.append("Workspace files detected: " + ", ".join(str(x) for x in files[:36]))
+        if len(files) > 36:
+            lines.append(f"  (+{len(files) - 36} additional files)")
+    if images:
+        lines.append(
+            "Visual drawing/image files (inspect directly with read_file): "
+            + ", ".join(str(x) for x in images)
+        )
+    if pkgs:
+        lines.append("Available Python libraries: " + ", ".join(str(x) for x in pkgs))
+    return "\n".join(lines)
+
+
+def _entry_fingerprint(entry: dict[str, Any]) -> str:
+    clean_builtins = [
+        {k: v for k, v in b.items() if k not in ("_reg_digests", "_is_static_literal")}
+        if isinstance(b, dict)
+        else b
+        for b in (entry.get("builtin_checks") or ())
+    ]
+    spec_obj = {
+        "builtin_checks": clean_builtins,
+        "python_code": str(entry.get("python_code") or "").strip(),
+        "script_path": str(entry.get("script_path") or "").strip(),
+    }
+    return hashlib.sha256(
+        json.dumps(spec_obj, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()
+
+
+async def run_engineering_checks_direct(
+    session: Any,
+    state: GuardState,
+    args: dict[str, Any],
+    *,
+    from_model_tool: bool = False,
+) -> dict[str, Any]:
+    """Executes and registers independent engineering checks bound to deliverable SHA-256 digests."""
+    raw_paths = args.get("paths")
+    targets = _resolve_paths(state, raw_paths) if raw_paths else list(state.deliverables)
+    cid = str(args.get("check_id") or f"check_{len(state.registered_checks) + 1}").strip()
+    builtin_checks = args.get("builtin_checks")
+    if builtin_checks is not None and not isinstance(builtin_checks, list):
+        raise TypeError("builtin_checks must be an array of check objects")
+    py_code = str(args.get("python_code") or "").strip()
+    sc_path = str(args.get("script_path") or "").strip()
+    if not builtin_checks and not py_code and not sc_path:
+        raise ValueError(
+            "Provide at least one of builtin_checks, python_code, or script_path"
+        )
+    b_copy = copy.deepcopy(builtin_checks or [])
+    static_literal = bool(
+        b_copy
+        and not py_code
+        and not sc_path
+        and not any(isinstance(b, dict) and b.get("data_path") for b in b_copy)
+    )
+    entry: dict[str, Any] = {
+        "check_id": cid,
+        "builtin_checks": b_copy,
+        "python_code": py_code,
+        "script_path": sc_path,
+        "static_literal": static_literal,
+    }
+    has_prior_failures = bool(
+        isinstance(state.last_check_report, dict)
+        and state.last_check_report.get("failed_hard")
+    )
+    locked_phase = bool(
+        state.in_verify
+        or state.in_repair
+        or (from_model_tool and has_prior_failures)
+    )
+    updated_reg = (
+        {}
+        if (args.get("replace") and not locked_phase)
+        else copy.deepcopy(state.registered_checks)
+    )
+    store_key = cid
+    if locked_phase and cid in updated_reg:
+        if _entry_fingerprint(entry) == _entry_fingerprint(updated_reg[cid]):
+            store_key = ""
+        else:
+            suffix_idx = 1
+            while f"{cid}__extra_{suffix_idx}" in updated_reg:
+                suffix_idx += 1
+            store_key = f"{cid}__extra_{suffix_idx}"
+            entry["check_id"] = store_key
+    if store_key:
+        updated_reg[store_key] = entry
+    report = await _execute(
+        session,
+        state,
+        _run_checks_op,
+        targets,
+        check_spec={"entries": list(updated_reg.values())},
+    )
+    if "checks" not in report:
+        return {
+            "ok": False,
+            "reason": report.get("reason", "Engineering check execution failed"),
+            "checks": [],
+            "failed_hard": [report.get("reason", "Engineering check execution failed")],
+        }
+    if store_key:
+        cur_digs = dict(report.get("digests") or {})
+        entry["registered_digests"] = cur_digs
+        for b_item in entry["builtin_checks"]:
+            if isinstance(b_item, dict):
+                is_lit = not bool(b_item.get("data_path"))
+                b_item["_is_static_literal"] = is_lit
+                if is_lit:
+                    b_item.setdefault("_reg_digests", cur_digs)
+        updated_reg[store_key] = entry
+    state.registered_checks = updated_reg
+    state.last_check_report = report
+    return report
+
+
+async def reverify_registered_checks(
+    session: Any, state: GuardState, paths: list[str] | None = None
+) -> dict[str, Any]:
+    """Re-executes all registered independent engineering checks against current deliverables."""
+    if not state.registered_checks:
+        return {"ok": True, "digests": {}, "checks": [], "failed_hard": []}
+    targets = _resolve_paths(state, paths) if paths else list(state.deliverables)
+    report = await _execute(
+        session,
+        state,
+        _run_checks_op,
+        targets,
+        check_spec={"entries": list(state.registered_checks.values())},
+    )
+    if "checks" not in report:
+        report = {
+            "ok": False,
+            "digests": {},
+            "checks": [],
+            "failed_hard": [report.get("reason", "Post-repair check execution failed")],
+        }
+    state.last_check_report = report
+    return report
+
+
 async def handle_guard_tool(
     session: Any, state: GuardState, name: str, args: dict[str, Any]
 ) -> str:
@@ -3611,6 +4411,10 @@ async def handle_guard_tool(
             result = await audit_deliverables_direct(session, state, args.get("paths"))
         elif name == "snapshot_incumbent":
             result = await snapshot_incumbent_direct(session, state, args.get("paths"))
+        elif name == "run_engineering_checks":
+            result = await run_engineering_checks_direct(
+                session, state, args, from_model_tool=True
+            )
         else:
             result = {"ok": False, "reason": f"Unknown guard tool: {name}"}
     except (TypeError, ValueError) as exc:
