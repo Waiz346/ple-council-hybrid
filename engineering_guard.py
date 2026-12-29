@@ -207,12 +207,14 @@ ENGINEERING_CHECK_TOOL_SPECS: list[dict[str, Any]] = [
             " joint_face_tol, cross_service_clearance), 'point_to_network_reach_coverage'"
             " (segments, reach, min_coverage, groups, services, mandatory_targets),"
             " 'schedule_and_envelope_agreement' (scenarios, schedule_values,"
-            " reported_governing, direction), 'equipment_inventory_reconciliation'"
+            " reported_governing, direction, required_metrics), 'equipment_inventory_reconciliation'"
             " (source_counts, modeled_counts)] plus optional 'data_path' JSON file"
-            " to re-read live deliverables on re-verification), OR python_code /"
-            " script_path reading current files and appending dicts to CHECKS:"
-            " CHECKS.append({'id': 'c1', 'passed': True, 'hard': True, 'actual': 0.0,"
-            " 'limit': 0.5, 'detail': 'gap=0.0 m'}) where 'passed' MUST be a Python bool."
+            " to re-read live deliverables on re-verification without duplicating inline"
+            " geometry fields), OR python_code / script_path reading current deliverable"
+            " bytes and appending dicts to CHECKS:"
+            " CHECKS.append({'id': 'c1', 'op': '<=', 'passed': gap <= 0.5, 'hard': True,"
+            " 'actual': gap, 'limit': 0.5, 'detail': 'gap=0.0 m'}) where 'passed' MUST"
+            " be a Python bool consistent with 'actual' <op> 'limit'."
         ),
         {
             "paths": _PATHS,
@@ -1947,6 +1949,7 @@ def _checks_main(op, payload):
 
 
 def _run_checks_op(targets, check_spec, workdir):
+    import ast as _a
     import builtins as bi
     import contextlib as cl
     import hashlib as hl
@@ -1954,7 +1957,7 @@ def _run_checks_op(targets, check_spec, workdir):
     import itertools as it
     import json
     import math as m
-    import runpy
+    import re as _r
     from pathlib import Path
 
     P = it.pairwise
@@ -1962,10 +1965,13 @@ def _run_checks_op(targets, check_spec, workdir):
     def fin(v):
         return isinstance(v, (int, float)) and not isinstance(v, bool) and m.isfinite(v)
 
-    def mk(c, ok, a, lm, dt, hd=True):
+    def mk(c, ok, a, lm, dt, hd=True, fb=True, op=""):
         if not isinstance(ok, bool):
             dt, ok = f"non-boolean passed={ok!r}", False
-        return {"id": str(c), "passed": ok, "hard": bool(hd), "actual": a, "limit": lm, "detail": str(dt)}
+        d = {"id": str(c), "passed": ok, "hard": bool(hd), "actual": a, "limit": lm, "detail": str(dt), "file_backed": bool(fb)}
+        if op:
+            d["op"] = str(op)
+        return d
 
     def d2(p, a, b):
         ux, uy, vx, vy = b[0] - a[0], b[1] - a[1], p[0] - a[0], p[1] - a[1]
@@ -2006,7 +2012,7 @@ def _run_checks_op(targets, check_spec, workdir):
     def check_network_2d(source_segments, target_segments, max_gap=1e-3, require_internal_connectivity=True, check_id="net2d"):
         s, t, lm = s2(source_segments), s2(target_segments), float(max_gap)
         if not s or not t:
-            return mk(check_id, False, None, lm, "missing source_segments or target_segments")
+            return mk(check_id, False, None, lm, "missing source_segments or target_segments", op="<=")
         g = min(sd2(a, b, c, d) for a, b in t for c, d in s)
         if require_internal_connectivity and len(t) > 1:
             vs, rm = {0}, set(range(1, len(t)))
@@ -2015,7 +2021,7 @@ def _run_checks_op(targets, check_spec, workdir):
                 g = max(g, bd)
                 vs.add(bj)
                 rm.remove(bj)
-        return mk(check_id, bool(g <= lm + 1e-9), round(g, 6), lm, f"gap={g:.4f} vs {lm:.4f}")
+        return mk(check_id, bool(g <= lm + 1e-9), round(g, 6), lm, f"gap={g:.4f} vs {lm:.4f}", op="<=")
 
     def check_polygon_exclusion(polylines, exclusion_polygons, allow_boundary_touch=False, boundary_tol=1e-6, samples=16, check_id="poly2d"):
         del samples
@@ -2054,8 +2060,8 @@ def _run_checks_op(targets, check_spec, workdir):
                         bad.append(f"{lid}->{pid}@({hit[0]:.2f},{hit[1]:.2f})")
                         break
         if not hs or not hp:
-            return mk(check_id, False, None, 0, "missing polylines or exclusion_polygons")
-        return mk(check_id, not bad, len(bad), 0, "0 violations" if not bad else "; ".join(bad[:6]))
+            return mk(check_id, False, None, 0, "missing polylines or exclusion_polygons", op="<=")
+        return mk(check_id, not bad, len(bad), 0, "0 violations" if not bad else "; ".join(bad[:6]), op="<=")
 
     def check_solid_3d_clashes(segments, joint_face_tol=1e-3, cross_service_clearance=0.0, check_id="clash3d"):
         sgs, bxs, bad = list(segments or ()), [], []
@@ -2085,7 +2091,7 @@ def _run_checks_op(targets, check_spec, workdir):
                 ov = [min(hi[k], bxs[j][1][k]) - max(li[k], bxs[j][0][k]) + rc for k in range(3)]
                 if all(v > (float(joint_face_tol) if sm else 1e-6) for v in ov):
                     bad.append(f"{si.get('id', i)} x {sj.get('id', j)} ({'same-service solid overlap' if sm else 'cross-service clash'}, pen={min(ov):.4f})")
-        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]))
+        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]), op="<=")
 
     def d3(p, a, b):
         u, v = [b[k] - a[k] for k in range(3)], [p[k] - a[k] for k in range(3)]
@@ -2099,7 +2105,7 @@ def _run_checks_op(targets, check_spec, workdir):
             by.setdefault(str(s.get("service", "d")), []).append(([float(v) for v in s["start"]], [float(v) for v in s["end"]]))
         srvs, gr, mn, rl, clm = list(services or sorted(by)), dict(groups or {}), list(mandatory_targets or ()), float(reach), float(min_coverage)
         if not by or not srvs or (not gr and not mn):
-            return mk(check_id, False, 0.0, clm, "missing routing segments or consumer targets")
+            return mk(check_id, False, 0.0, clm, "missing routing segments or consumer targets", op=">=")
         bad, mc = [], 1.0
         for gn, gps in sorted(gr.items()):
             pts = [[float(v) for v in (p["point"] if isinstance(p, dict) else p)] for p in (gps or ())]
@@ -2118,21 +2124,24 @@ def _run_checks_op(targets, check_spec, workdir):
             dt = min((d3([float(v) for v in tg["point"]], a, b) for a, b in ss), default=m.inf)
             if dt > rl + 1e-9:
                 bad.append(f"unreached {tg.get('id', 'target')} ({dt:.3f})")
-        return mk(check_id, not bad, round(mc, 4), clm, "ok" if not bad else "; ".join(bad[:6]))
+        return mk(check_id, not bad, round(mc, 4), clm, "ok" if not bad else "; ".join(bad[:6]), op=">=")
 
-    def check_schedule_envelope(scenarios, schedule_values=None, reported_governing=None, direction="max", rel_tol=1e-3, abs_tol=1e-6, check_id="sched"):
+    def check_schedule_envelope(scenarios, schedule_values=None, reported_governing=None, direction="max", rel_tol=1e-3, abs_tol=1e-6, required_metrics=None, check_id="sched"):
         sc = dict(scenarios or {})
         has_sv = schedule_values is not None
         svd = dict(schedule_values or {})
         rg = reported_governing if isinstance(reported_governing, dict) else {}
         gm = str(rg.get("metric") or "")
         if not sc or any(not isinstance(v, dict) or not v for v in sc.values()) or (not has_sv and not gm):
-            return mk(check_id, False, None, 0, "missing scenarios or schedule")
+            return mk(check_id, False, None, 0, "missing scenarios or schedule", op="<=")
         bad, rt, at = [], float(rel_tol), float(abs_tol)
+        s_cols = set().union(*(v.keys() for v in sc.values() if isinstance(v, dict)))
+        req_m = set(required_metrics or ()) | s_cols | ({gm} if gm else set())
         if has_sv:
-            rks = set().union(*(v.keys() for v in svd.values() if isinstance(v, dict)))
-            if not svd or not rks:
-                return mk(check_id, False, None, 0, "empty schedule rows")
+            sv_cols = set().union(*(v.keys() for v in svd.values() if isinstance(v, dict)))
+            rks = req_m | sv_cols
+            if not svd or not sv_cols or not rks:
+                return mk(check_id, False, None, 0, "empty schedule rows", op="<=")
             for sn in sorted(set(sc) | set(svd)):
                 rv = svd.get(sn)
                 if sn not in sc or not isinstance(rv, dict) or not rv or not (rks <= set(rv)):
@@ -2151,14 +2160,14 @@ def _run_checks_op(targets, check_spec, workdir):
                     bad.append(f"gov!={tv:.4g}")
                 if rg.get("scenario") and not m.isclose(tv, dict(prs).get(str(rg["scenario"]), m.nan), rel_tol=rt, abs_tol=at):
                     bad.append(f"case!={ts}")
-        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]))
+        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]), op="<=")
 
     def check_inventory(source_counts, modeled_counts, check_id="inv"):
         s, md = dict(source_counts or {}), dict(modeled_counts or {})
         if not s:
-            return mk(check_id, False, None, 0, "missing source_counts")
+            return mk(check_id, False, None, 0, "missing source_counts", op="<=")
         bad = [f"{k}:{md.get(k, 0)}!={s.get(k, 0)}" for k in sorted(set(s) | set(md)) if md.get(k, 0) != s.get(k, 0)]
-        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]))
+        return mk(check_id, not bad, len(bad), 0, "ok" if not bad else "; ".join(bad[:6]), op="<=")
 
     def rp(sp):
         c = Path.cwd()
@@ -2186,32 +2195,185 @@ def _run_checks_op(targets, check_spec, workdir):
     )
     ks = {k: lcl[n] for k, n in fns if n in lcl}
     hs = {n: lcl[n] for _, n in fns if n in lcl}
-    out, seen_fail_ids = [], set()
+    out, seen_fail_ids, sc_srcs = [], set(), {}
+    def run_custom(ent, c0, bl_lims):
+        cd, sp, fz = str(ent.get("python_code") or "").strip(), str(ent.get("script_path") or "").strip(), ent.get("_frozen_script_code")
+        src_exec, src_lbl = cd, "<chk>"
+        if not cd:
+            sp_p = rp(sp) if sp else Path("<script>")
+            src_lbl = str(sp_p)
+            if isinstance(fz, str) and fz:
+                src_exec = fz
+            else:
+                try:
+                    src_exec = sp_p.read_text("utf-8")
+                    sc_srcs[c0] = src_exec
+                except Exception as e:  # noqa: BLE001
+                    out.append(mk(c0, False, None, None, f"{type(e).__name__}: {e}", fb=False))
+                    return
+        c_true, a_ops = False, set()
+        with cl.suppress(SyntaxError, ValueError):
+            for nd in _a.walk(_a.parse(src_exec)):
+                if isinstance(nd, _a.Dict):
+                    ks_d = [k.value if isinstance(k, _a.Constant) else None for k in nd.keys]
+                    if "passed" in ks_d and "op" not in ks_d:
+                        pv = nd.values[ks_d.index("passed")]
+                        if isinstance(pv, _a.Constant) and pv.value is True:
+                            c_true = True
+                        elif isinstance(pv, _a.Compare) and len(pv.ops) == 1:
+                            om = {_a.LtE: "<=", _a.Lt: "<", _a.GtE: ">=", _a.Gt: ">", _a.Eq: "==", _a.NotEq: "!="}
+                            if type(pv.ops[0]) in om:
+                                a_ops.add(om[type(pv.ops[0])])
+        bf, touched = io.StringIO(), []
+        orig_open, orig_iopen, orig_popen = bi.open, io.open, Path.open
+
+        class _RP:
+            def __init__(s, fh, ok_p, tr):
+                s._f, s._p, s._t = fh, ok_p, tr
+
+            def _hit(s, d):
+                if s._p and d:
+                    s._t.append(s._p)
+                return d
+
+            def read(s, *a, **k):
+                return s._hit(s._f.read(*a, **k))
+
+            def readline(s, *a, **k):
+                return s._hit(s._f.readline(*a, **k))
+
+            def readlines(s, *a, **k):
+                return s._hit(s._f.readlines(*a, **k))
+
+            def readinto(s, b0):
+                n0 = s._f.readinto(b0)
+                if s._p and n0:
+                    s._t.append(s._p)
+                return n0
+
+            def __iter__(s):
+                for ln in s._f:
+                    s._hit(ln)
+                    yield ln
+
+            def __next__(s):
+                return s._hit(next(s._f))
+
+            def __enter__(s):
+                s._f.__enter__()
+                return s
+
+            def __exit__(s, *a):
+                return s._f.__exit__(*a)
+
+            def __getattr__(s, k):
+                return getattr(s._f, k)
+
+        def _tag(fp):
+            with cl.suppress(OSError, TypeError, ValueError):
+                rp0 = Path(fp).resolve()
+                if any(rp0 == rt or rp0.is_relative_to(rt) for rt in ex_roots):
+                    return str(rp0)
+            return ""
+
+        def _wopen(file, *a, _fn=orig_open, _t=touched, _tg=_tag, _rp=_RP, **k):
+            return _rp(_fn(file, *a, **k), _tg(file), _t)
+
+        def _wpopen(self_p, *a, _fn=orig_popen, _t=touched, _tg=_tag, _rp=_RP, **k):
+            return _rp(_fn(self_p, *a, **k), _tg(self_p), _t)
+
+        ns = {"__name__": "__main__" if sp and not cd else "__ple_check__", "__file__": src_lbl, "CHECKS": [], "ple_checks": type("P", (), {k: staticmethod(v) for k, v in hs.items()}), **hs}
+        try:
+            bi.open, io.open, Path.open = _wopen, _wopen, _wpopen
+            with cl.redirect_stdout(bf):
+                exec(compile(src_exec, src_lbl, "exec"), ns)  # noqa: S102
+        except Exception as e:  # noqa: BLE001
+            out.append(mk(c0, False, None, None, f"{type(e).__name__}: {e}", fb=False))
+            return
+        finally:
+            bi.open, io.open, Path.open = orig_open, orig_iopen, orig_popen
+        col, tx = list(ns.get("CHECKS") or ()), bf.getvalue().strip()
+        if not col and tx:
+            with cl.suppress(ValueError):
+                pr = json.loads(tx.splitlines()[-1].strip())
+                col = pr["checks"] if (isinstance(pr, dict) and isinstance(pr.get("checks"), list)) else (pr if isinstance(pr, list) else ([pr] if isinstance(pr, dict) and "passed" in pr else []))
+        if not col:
+            out.append(mk(c0, False, None, None, f"no structured CHECKS entry emitted{': ' + tx[-140:] if tx else ''}", fb=False))
+            return
+        v_ops = {"<=", "<", ">=", ">", "==", "!="}
+        for ki, co in enumerate(col):
+            if not isinstance(co, dict):
+                out.append(mk(f"{c0}_{ki}", False, None, None, "non-dict CHECKS entry", fb=False))
+                continue
+            raw_id = str(co.get("id") or co.get("check_id") or "").strip()
+            cid_use = raw_id or f"{c0}_{ki}"
+            ok_v, act_v, lim_v = co.get("passed"), co.get("actual"), co.get("limit")
+            op_v = str(co.get("op") or "").strip()
+            det_s = str(co.get("detail") or "")
+            if not raw_id or not isinstance(ok_v, bool) or not fin(act_v) or not fin(lim_v):
+                det_bad = f"non-boolean passed={ok_v!r}" if not isinstance(ok_v, bool) else "incomplete check evidence: requires id, bool passed, and finite numeric actual and limit"
+                out.append(mk(cid_use, False, act_v, lim_v, det_bad, co.get("hard", True), fb=False))
+                continue
+            if ex_roots and not touched:
+                out.append(mk(cid_use, False, act_v, lim_v, "custom check did not read any bytes from current deliverable file", co.get("hard", True), fb=False))
+                continue
+            if op_v and op_v not in v_ops:
+                out.append(mk(cid_use, False, act_v, lim_v, f"invalid comparison op={op_v!r}", co.get("hard", True), fb=bool(touched)))
+                continue
+            if not op_v and c_true:
+                out.append(mk(cid_use, False, act_v, lim_v, "constant passed=True requires explicit op ('<=', '>=', '==', '<', '>')", co.get("hard", True), fb=bool(touched)))
+                continue
+            txt_l = f"{cid_use} {det_s}".lower()
+            has_up = bool(_r.search(r"\b(?:max|maximum|gap|clash|overlap|error|drop|violat|exceed|at\s+most)\b", txt_l))
+            has_lo = bool(_r.search(r"\b(?:min|minimum|reach|coverage|savings|at\s+least)\b", txt_l))
+            op_use = op_v or (next(iter(a_ops)) if len(a_ops) == 1 else ("<=" if (has_up and not has_lo) else (">=" if (has_lo and not has_up) else "==")))
+            if (op_v in (">=", ">") and has_up and not has_lo) or (op_v in ("<=", "<") and has_lo and not has_up):
+                out.append(mk(cid_use, False, act_v, lim_v, f"comparison op {op_v!r} contradicts bound direction in {cid_use!r}", co.get("hard", True), fb=bool(touched), op=op_v))
+                continue
+            af, lf = float(act_v), float(lim_v)
+            if cid_use in bl_lims:
+                b_op, b_lf = bl_lims[cid_use]
+                b_f = float(b_lf)
+                if (b_op in ("<=", "<") and lf > b_f + 1e-9) or (b_op in (">=", ">") and lf < b_f - 1e-9) or (b_op == "==" and not m.isclose(lf, b_f, rel_tol=1e-6, abs_tol=1e-7)):
+                    out.append(mk(cid_use, False, act_v, lim_v, f"registered limit {b_f} cannot be loosened to {lf}", co.get("hard", True), fb=bool(touched), op=op_use))
+                    continue
+            calc_ok = (af <= lf + 1e-5) if op_use == "<=" else ((af < lf + 1e-7) if op_use == "<" else ((af >= lf - 1e-5) if op_use == ">=" else ((af > lf - 1e-7) if op_use == ">" else (m.isclose(af, lf, rel_tol=1e-3, abs_tol=1e-5) if op_use == "==" else (not m.isclose(af, lf, rel_tol=1e-6, abs_tol=1e-7))))))
+            if ok_v and not calc_ok:
+                out.append(mk(cid_use, False, act_v, lim_v, f"recomputed {af} {op_use} {lf} is False", co.get("hard", True), fb=bool(touched), op=op_use))
+            else:
+                out.append(mk(cid_use, ok_v, act_v, lim_v, det_s, co.get("hard", True), fb=bool(touched or not ex_roots), op=op_use))
+
     for ent in check_spec.get("entries") or ():
         c0, rd0 = str(ent.get("check_id") or "custom"), ent.get("registered_digests")
+        bl_lims = ent.get("_baseline_limits") if isinstance(ent.get("_baseline_limits"), dict) else {}
         for bi_i, b in enumerate(ent.get("builtin_checks") or ()):
             if not isinstance(b, dict):
-                out.append(mk(f"{c0}_{bi_i}", False, None, None, "non-object check"))
+                out.append(mk(f"{c0}_{bi_i}", False, None, None, "non-object check", fb=False))
                 continue
             bc = str(b.get("check_id") or b.get("id") or f"{c0}_{bi_i}")
             brd = b.get("_reg_digests") if isinstance(b.get("_reg_digests"), dict) else (rd0 if isinstance(rd0, dict) else None)
             bstl = b.get("_is_static_literal", not bool(b.get("data_path")))
             if bstl and brd and dg != brd:
-                out.append(mk(bc, False, None, None, "stale static literal check invalidated after deliverable change; re-read current files", b.get("hard", True)))
+                out.append(mk(bc, False, None, None, "stale static literal check invalidated after deliverable change; re-read current files", b.get("hard", True), fb=False))
                 continue
             fn = ks.get(str(b.get("kind") or b.get("type") or ""))
             if fn is None:
-                out.append(mk(bc, False, None, None, "unknown kind", b.get("hard", True)))
+                out.append(mk(bc, False, None, None, "unknown kind", b.get("hard", True), fb=False))
                 continue
-            mg = dict(b)
-            if b.get("data_path"):
+            mg, has_dp = dict(b), bool(b.get("data_path"))
+            if has_dp:
                 try:
                     ld = json.loads(rp(str(b["data_path"])).read_text("utf-8"))
-                    if isinstance(ld, dict):
-                        for dk, dv in ld.items():
-                            mg.setdefault(dk, dv)
+                    if not isinstance(ld, dict) or not ld:
+                        out.append(mk(bc, False, None, None, "data_path must hold a non-empty JSON object", b.get("hard", True), fb=False))
+                        continue
+                    dups = sorted(k for k in ld if k in b and k not in ("kind", "type", "hard", "id", "check_id", "data_path", "_reg_digests", "_is_static_literal"))
+                    if dups:
+                        out.append(mk(bc, False, None, None, f"conflicting inline and data_path fields: {','.join(dups)}", b.get("hard", True), fb=False))
+                        continue
+                    mg.update(ld)
                 except Exception as e:  # noqa: BLE001
-                    out.append(mk(bc, False, None, None, f"data_path error: {e}", b.get("hard", True)))
+                    out.append(mk(bc, False, None, None, f"data_path error: {e}", b.get("hard", True), fb=False))
                     continue
             kw = {k: v for k, v in mg.items() if k not in ("kind", "type", "hard", "id", "data_path", "_reg_digests", "_is_static_literal")}
             kw.setdefault("check_id", bc)
@@ -2221,69 +2383,20 @@ def _run_checks_op(targets, check_spec, workdir):
                 r = mk(bc, False, None, None, f"{type(e).__name__}: {e}")
             if "hard" in b:
                 r["hard"] = bool(b["hard"])
+            r["file_backed"] = bool(has_dp or not ex_roots)
             out.append(r)
-        cd, sp = str(ent.get("python_code") or "").strip(), str(ent.get("script_path") or "").strip()
-        if cd or sp:
-            bf, touched = io.StringIO(), []
-            orig_open, orig_iopen, orig_popen = bi.open, io.open, Path.open
-
-            def _trk(fp, _t=touched):
-                with cl.suppress(OSError, TypeError, ValueError):
-                    rp0 = Path(fp).resolve()
-                    if any(rp0 == rt or rp0.is_relative_to(rt) for rt in ex_roots):
-                        _t.append(str(rp0))
-
-            def _wopen(file, *a, _fn=orig_open, _tk=_trk, **k):
-                _tk(file)
-                return _fn(file, *a, **k)
-
-            def _wpopen(self_p, *a, _fn=orig_popen, _tk=_trk, **k):
-                _tk(self_p)
-                return _fn(self_p, *a, **k)
-
-            ns = {"__name__": "__ple_check__", "CHECKS": [], "ple_checks": type("P", (), {k: staticmethod(v) for k, v in hs.items()}), **hs}
-            try:
-                bi.open, io.open, Path.open = _wopen, _wopen, _wpopen
-                with cl.redirect_stdout(bf):
-                    if cd:
-                        exec(compile(cd, "<chk>", "exec"), ns)  # noqa: S102
-                    else:
-                        _trk(rp(sp))
-                        ns.update(runpy.run_path(str(rp(sp)), init_globals=ns, run_name="__main__"))
-            except Exception as e:  # noqa: BLE001
-                out.append(mk(c0, False, None, None, f"{type(e).__name__}: {e}"))
-                continue
-            finally:
-                bi.open, io.open, Path.open = orig_open, orig_iopen, orig_popen
-            col, tx = list(ns.get("CHECKS") or ()), bf.getvalue().strip()
-            if not col and tx:
-                with cl.suppress(ValueError):
-                    pr = json.loads(tx.splitlines()[-1].strip())
-                    col = pr["checks"] if (isinstance(pr, dict) and isinstance(pr.get("checks"), list)) else (pr if isinstance(pr, list) else ([pr] if isinstance(pr, dict) and "passed" in pr else []))
-            if not col:
-                out.append(mk(c0, False, None, None, f"no structured CHECKS entry emitted{': ' + tx[-140:] if tx else ''}"))
-            else:
-                for ki, co in enumerate(col):
-                    if not isinstance(co, dict):
-                        out.append(mk(f"{c0}_{ki}", False, None, None, "non-dict CHECKS entry"))
-                        continue
-                    raw_id = str(co.get("id") or co.get("check_id") or "").strip()
-                    cid_use = raw_id or f"{c0}_{ki}"
-                    ok_v, act_v, lim_v = co.get("passed"), co.get("actual"), co.get("limit")
-                    if not raw_id or not isinstance(ok_v, bool) or not fin(act_v) or not fin(lim_v):
-                        det_bad = f"non-boolean passed={ok_v!r}" if not isinstance(ok_v, bool) else "incomplete check evidence: requires id, bool passed, and finite numeric actual and limit"
-                        out.append(mk(cid_use, False, act_v, lim_v, det_bad, co.get("hard", True)))
-                    elif ex_roots and not touched:
-                        out.append(mk(cid_use, False, act_v, lim_v, "custom check did not read any current deliverable file", co.get("hard", True)))
-                    else:
-                        out.append(mk(cid_use, ok_v, act_v, lim_v, co.get("detail") or "", co.get("hard", True)))
+        if ent.get("python_code") or ent.get("script_path") or ent.get("_frozen_script_code"):
+            run_custom(ent, c0, bl_lims)
     for idx_c, item_c in enumerate(out):
         if item_c.get("hard", True) and not item_c.get("passed"):
             seen_fail_ids.add(item_c["id"])
         elif item_c["id"] in seen_fail_ids:
             item_c["id"] = f"{item_c['id']}__dup_{idx_c}"
     fh = [f"{c['id']}: {c['detail']}" for c in out if c.get("hard", True) and not c.get("passed")]
-    return {"ok": not fh and bool(out), "digests": dg, "checks": out, "failed_hard": fh}
+    res_d = {"ok": not fh and bool(out), "digests": dg, "checks": out, "failed_hard": fh}
+    if sc_srcs:
+        res_d["script_sources"] = sc_srcs
+    return res_d
 
 
 def _workspace_recon_op(_targets):
@@ -2367,7 +2480,7 @@ _CHECK_KIND_TO_HELPERS: dict[str, set[str]] = {
     "schedule_and_envelope_agreement": {"check_schedule_envelope"},
     "equipment_inventory_reconciliation": {"check_inventory"},
 }
-_PRUNABLE_CHECK_HELPERS = frozenset().union(*_CHECK_KIND_TO_HELPERS.values())
+_PRUNABLE_CHECK_HELPERS = frozenset({"run_custom"}).union(*_CHECK_KIND_TO_HELPERS.values())
 
 
 def _minify_python_tokens(src: str) -> str:
@@ -2462,10 +2575,13 @@ def _needed_check_helpers(payload: str) -> frozenset[str] | None:
     for ent in entries:
         if not isinstance(ent, dict):
             return None
-        if str(ent.get("script_path") or "").strip():
+        sc_p = str(ent.get("script_path") or "").strip()
+        fz_c = str(ent.get("_frozen_script_code") or "").strip()
+        if sc_p and not fz_c:
             return None
-        py_code = str(ent.get("python_code") or "").strip()
+        py_code = str(ent.get("python_code") or "").strip() or fz_c
         if py_code:
+            needed.add("run_custom")
             if any(tok in py_code for tok in ("getattr", "globals", "__dict__")):
                 return None
             for hname, hset in helper_map.items():
@@ -2491,7 +2607,7 @@ def _build_remote_python_cmd(operation: Any, payload: str) -> str:
     ).encode("utf-8")
     # Compress large operations with a single ASCII base64 layer to stay well
     # under Windows cmd.exe's 8,191-character command-line ceiling.
-    if len(source) > 3000:
+    if len(source) > 1200:
         z_packed = base64.b64encode(zlib.compress(source, level=9, wbits=-15)).decode("ascii")
         z_cmd = (
             '-c "import base64,zlib;'
@@ -4281,6 +4397,7 @@ def _entry_fingerprint(entry: dict[str, Any]) -> str:
         "builtin_checks": clean_builtins,
         "python_code": str(entry.get("python_code") or "").strip(),
         "script_path": str(entry.get("script_path") or "").strip(),
+        "frozen_script_sha256": str(entry.get("_frozen_script_sha256") or ""),
     }
     return hashlib.sha256(
         json.dumps(spec_obj, sort_keys=True, ensure_ascii=True).encode()
@@ -4361,9 +4478,31 @@ async def run_engineering_checks_direct(
             "checks": [],
             "failed_hard": [report.get("reason", "Engineering check execution failed")],
         }
+    for rkey, rsrc in (report.get("script_sources") or {}).items():
+        if rkey in updated_reg and isinstance(rsrc, str):
+            updated_reg[rkey].setdefault("_frozen_script_code", rsrc)
+            updated_reg[rkey].setdefault(
+                "_frozen_script_sha256",
+                hashlib.sha256(rsrc.encode("utf-8")).hexdigest(),
+            )
     if store_key:
         cur_digs = dict(report.get("digests") or {})
         entry["registered_digests"] = cur_digs
+        bl_map: dict[str, list[Any]] = dict(entry.get("_baseline_limits") or {})
+        for chk_item in report.get("checks") or ():
+            if (
+                isinstance(chk_item, dict)
+                and chk_item.get("hard", True)
+                and isinstance(chk_item.get("limit"), (int, float))
+                and not isinstance(chk_item.get("limit"), bool)
+                and chk_item.get("op")
+                and str(chk_item.get("id") or "")
+            ):
+                bl_map.setdefault(
+                    str(chk_item["id"]), [str(chk_item["op"]), float(chk_item["limit"])]
+                )
+        if bl_map:
+            entry["_baseline_limits"] = bl_map
         for b_item in entry["builtin_checks"]:
             if isinstance(b_item, dict):
                 is_lit = not bool(b_item.get("data_path"))
@@ -4371,6 +4510,7 @@ async def run_engineering_checks_direct(
                 if is_lit:
                     b_item.setdefault("_reg_digests", cur_digs)
         updated_reg[store_key] = entry
+    report.pop("script_sources", None)
     state.registered_checks = updated_reg
     state.last_check_report = report
     return report
@@ -4397,6 +4537,7 @@ async def reverify_registered_checks(
             "checks": [],
             "failed_hard": [report.get("reason", "Post-repair check execution failed")],
         }
+    report.pop("script_sources", None)
     state.last_check_report = report
     return report
 

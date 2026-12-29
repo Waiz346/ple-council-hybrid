@@ -41,6 +41,7 @@ import copy
 import json
 import math
 import os
+import pathlib
 import posixpath
 import re
 import struct
@@ -2490,6 +2491,10 @@ class Agent:
                 and not isinstance(c.get("actual"), bool)
                 and isinstance(c.get("limit"), (int, float))
                 and not isinstance(c.get("limit"), bool)
+                and (
+                    not self.read_only
+                    or c.get("file_backed", True) is not False
+                )
                 for c in chk_items
             )
         )
@@ -2498,8 +2503,21 @@ class Agent:
         else:
           err_txt = ""
           if isinstance(parsed_chk, dict):
+            non_fb = (
+                isinstance(chk_items, list)
+                and chk_items
+                and all(
+                    isinstance(c, dict) and c.get("file_backed") is False
+                    for c in chk_items
+                )
+            )
             err_txt = str(
-                parsed_chk.get("reason")
+                (
+                    "check used inline static literals instead of reading deliverable files on disk"
+                    if non_fb
+                    else ""
+                )
+                or parsed_chk.get("reason")
                 or "; ".join(parsed_chk.get("failed_hard") or [])
                 or "missing measured check evidence"
             )
@@ -3230,6 +3248,8 @@ async def _finalize_post_repair(
       f" completed={repair_completed}"
       f" issues={len(audit_after.get('issues') or [])}"
   )
+  guard_state.last_repair_rolled_back = False  # type: ignore[attr-defined]
+  guard_state.last_post_repair_digests = dict(audit_after.get("digests") or {})  # type: ignore[attr-defined]
 
   checks_after: dict[str, Any] = {"ok": True, "checks": [], "failed_hard": []}
   engineering_regressed = False
@@ -3313,6 +3333,7 @@ async def _finalize_post_repair(
       )
 
   if not repair_completed or not audit_after.get("ok") or engineering_regressed:
+    guard_state.last_repair_rolled_back = True  # type: ignore[attr-defined]
     failure_issues = list(audit_after.get("issues") or [])
     if engineering_regressed:
       failure_issues.extend(
@@ -3325,19 +3346,41 @@ async def _finalize_post_repair(
       restored = await engineering_guard.restore_incumbent(
           session, guard_state
       )
-      restored_set = set(restored.get("restored") or [])
-      expected_set = (
-          set(pre_repair_bundle.get("snapshot_paths") or [])
-          | set(pre_repair_bundle.get("deliverables") or [])
-          | set(target_paths)
+      restored_set = {
+          _canon_deliverable_path(session.workdir, p)
+          for p in (restored.get("restored") or [])
+          if p
+      }
+      raw_expected_list = list(
+          dict.fromkeys(
+              list(pre_repair_bundle.get("snapshot_paths") or [])
+              + list(pre_repair_bundle.get("deliverables") or [])
+              + list(target_paths)
+          )
       )
-      expected_digests = dict(pre_repair_bundle.get("snapshot_digests") or {})
-      restored_digests = dict(restored.get("digests") or {})
-      if bool(restored.get("ok")) and expected_digests and not restored_digests:
+      expected_set = {
+          _canon_deliverable_path(session.workdir, p)
+          for p in raw_expected_list
+          if p
+      }
+      expected_digests = {
+          _canon_deliverable_path(session.workdir, k): v
+          for k, v in (pre_repair_bundle.get("snapshot_digests") or {}).items()
+          if k
+      }
+      raw_restored_digs = dict(restored.get("digests") or {})
+      if bool(restored.get("ok")) and expected_digests and not raw_restored_digs:
         verify_audit = await engineering_guard.audit_deliverables_direct(
-            session, guard_state, list(expected_digests)
+            session,
+            guard_state,
+            list(pre_repair_bundle.get("snapshot_digests") or {}),
         )
-        restored_digests = dict(verify_audit.get("digests") or {})
+        raw_restored_digs = dict(verify_audit.get("digests") or {})
+      restored_digests = {
+          _canon_deliverable_path(session.workdir, k): v
+          for k, v in raw_restored_digs.items()
+          if k
+      }
       digests_match = (not expected_digests) or (
           bool(restored_digests)
           and all(
@@ -3416,7 +3459,7 @@ async def _finalize_post_repair(
             "pre-repair incumbent snapshot."
         )
         return paired_summary
-      rescan_targets = sorted(expected_set) if expected_set else target_paths
+      rescan_targets = raw_expected_list if raw_expected_list else target_paths
       rescan = (
           await engineering_guard.audit_deliverables_direct(session, guard_state)
           if _use_default_deliverables(guard_state, rescan_targets)
@@ -3613,6 +3656,125 @@ async def _recover_or_disclose_failed_audit_on_low_time(
   return degraded
 
 
+def _canon_deliverable_path(workdir: str, raw_path: str) -> str:
+  """Normalizes relative and absolute deliverable paths against `workdir`."""
+  if not raw_path:
+    return ""
+  if workdir.startswith("/"):
+    joined = (
+        raw_path
+        if posixpath.isabs(raw_path)
+        else posixpath.join(workdir, raw_path)
+    )
+    return posixpath.normpath(joined)
+  p_obj = pathlib.Path(raw_path)
+  if not p_obj.is_absolute():
+    p_obj = pathlib.Path(workdir) / p_obj
+  try:
+    return os.path.normcase(str(p_obj.resolve()))
+  except OSError:
+    return os.path.normcase(os.path.normpath(str(p_obj)))
+
+
+_INSTR_BOUND_RE = re.compile(
+    r"\b(?:within|at\s+most|at\s+least|no\s+more\s+than|no\s+less\s+than|"
+    r"less\s+than|greater\s+than|max(?:imum)?(?:\s+[a-z_-]+){0,2}\s+(?:of|is)|"
+    r"min(?:imum)?(?:\s+[a-z_-]+){0,2}\s+(?:of|is)|[<>]=?)\s*"
+    r"(\d+(?:\.\d+)?)\s*"
+    r"(%|m|mm|cm|km|ft|in|kw|mw|kv|v|ka|a|mpa|gpa|kpa|pa|psi|ksi|kn|kip|degc|degf|°c|°f|kgal|gal|cfm|cfs)\b",
+    re.IGNORECASE,
+)
+
+
+def _uncovered_hard_requirements(
+    instruction: str,
+    guard_state: engineering_guard.GuardState,
+    check_report: dict[str, Any] | None,
+) -> list[str]:
+  """Identifies ledger or prompt hard requirements lacking file-backed check coverage."""
+  passing = [
+      c
+      for c in ((check_report or {}).get("checks") or [])
+      if isinstance(c, dict)
+      and c.get("hard", True)
+      and c.get("passed") is True
+      and c.get("file_backed", True) is not False
+      and isinstance(c.get("actual"), (int, float))
+      and not isinstance(c.get("actual"), bool)
+      and isinstance(c.get("limit"), (int, float))
+      and not isinstance(c.get("limit"), bool)
+  ]
+  uncovered: list[str] = []
+  for cid, cinfo in sorted(guard_state.constraints.items()):
+    if not cinfo.get("hard", True):
+      continue
+    b_txt = str(cinfo.get("bound") or "")
+    b_m = re.search(r"[-+]?\d+(?:\.\d+)?", b_txt)
+    b_val = float(b_m.group(0)) if b_m else None
+    cid_l = cid.lower()
+    matched = any(
+        cid_l in str(c.get("id") or "").lower()
+        or str(c.get("id") or "").lower() in cid_l
+        or (
+            b_val is not None
+            and math.isclose(
+                float(c["limit"]), b_val, rel_tol=1e-2, abs_tol=1e-5
+            )
+        )
+        for c in passing
+    )
+    if not matched:
+      uncovered.append(f"ledger constraint {cid}")
+
+  instr_text = instruction or ""
+  for m_b in _INSTR_BOUND_RE.finditer(instr_text):
+    val = float(m_b.group(1))
+    unit = m_b.group(2)
+    if not any(
+        math.isclose(float(c["limit"]), val, rel_tol=1e-2, abs_tol=1e-5)
+        for c in passing
+    ):
+      lbl = f"prompt bound {m_b.group(1)} {unit}"
+      if lbl not in uncovered:
+        uncovered.append(lbl)
+
+  instr_l = instr_text.lower()
+  if re.search(
+      r"\b(?:verify\s+connectivity|connected\s+to|connectivity|tie-in)\b",
+      instr_l,
+  ) and not any(
+      re.search(
+          r"tie|connect|gap|net|reach|road",
+          f"{c.get('id', '')} {c.get('detail', '')}".lower(),
+      )
+      for c in passing
+  ):
+    uncovered.append("spatial connectivity")
+  if re.search(
+      r"\b(?:clash-free|zero\s+clashes|no\s+clashes)\b", instr_l
+  ) and not any(
+      re.search(
+          r"clash|overlap|clear",
+          f"{c.get('id', '')} {c.get('detail', '')}".lower(),
+      )
+      for c in passing
+  ):
+    uncovered.append("3D clash check")
+  return uncovered
+
+
+def _summarize_verifier_objection(verdict_text: str) -> str:
+  lines = [
+      ln.strip()
+      for ln in (verdict_text or "").splitlines()
+      if ln.strip()
+      and not re.match(
+          r"^verdict\s*:\s*(?:pass|fail)\b", ln.strip(), re.IGNORECASE
+      )
+  ]
+  return (" ".join(lines))[:220] or "verifier reported FAIL"
+
+
 async def _finalize_authoritative_summary(
     session: taskbridge.Session,
     worker: Agent,
@@ -3620,6 +3782,7 @@ async def _finalize_authoritative_summary(
     summary: str,
     *,
     unverified_reason: str = "",
+    force_unverified: bool = False,
     unresolved_bash_failures: list[str] | None = None,
 ) -> str:
   """Ensures final summary reflects current deliverable check status without contradictory claims."""
@@ -3675,9 +3838,11 @@ async def _finalize_authoritative_summary(
               )
           )
         readable = [
-            it["path"] for it in (audit_cur.get("checked") or []) if it.get("ok")
+            it["path"]
+            for it in (audit_cur.get("checked") or [])
+            if isinstance(it, dict) and it.get("ok") and it.get("path")
         ]
-        if readable:
+        if readable and hasattr(session, "exec"):
           disk_txt = await engineering_guard.extract_readable_facts_summary(
               session, guard_state, readable
           )
@@ -3697,8 +3862,20 @@ async def _finalize_authoritative_summary(
       isinstance(rep_final, dict)
       and rep_final.get("checks")
       and rep_final.get("ok")
+      and all(
+          isinstance(c, dict) and c.get("file_backed", True) is not False
+          for c in rep_final["checks"]
+      )
+      and not _uncovered_hard_requirements(
+          session.instruction, guard_state, rep_final
+      )
   )
-  if unverified_reason and not checks_ok:
+  if (
+      unverified_reason
+      and (force_unverified or not checks_ok)
+      and "Unverified Deliverable Status" not in summary
+      and "Unverified Deliverable Summary" not in summary
+  ):
     disk_txt = ""
     if can_exec and target_paths:
       if audit_cur is None:
@@ -3712,9 +3889,11 @@ async def _finalize_authoritative_summary(
             )
         )
       readable = [
-          it["path"] for it in (audit_cur.get("checked") or []) if it.get("ok")
+          it["path"]
+          for it in (audit_cur.get("checked") or [])
+          if isinstance(it, dict) and it.get("ok") and it.get("path")
       ]
-      if readable:
+      if readable and hasattr(session, "exec"):
         disk_txt = await engineering_guard.extract_readable_facts_summary(
             session, guard_state, readable
         )
@@ -3864,13 +4043,21 @@ async def solve(session: taskbridge.Session) -> str:
         else:
           summary = _qualify_unresolved_claims(summary, claims)
           session.final_message = summary
-    if not is_fast_path:
+    if (
+        not is_fast_path
+        or guard_state.registered_checks
+        or (
+            isinstance(guard_state.last_check_report, dict)
+            and guard_state.last_check_report.get("failed_hard")
+        )
+    ):
       summary = await _finalize_authoritative_summary(
           session, worker, guard_state, summary
       )
     return summary or session.final_message
 
   unverified_exit_reason = ""
+  force_unverified_exit = False
   unresolved_bash_failures: list[str] = []
   min_verify_time = max(240.0, worker.finish_margin * 2.5)
   for round_idx in range(1, MAX_VERIFY_ROUNDS + 1):
@@ -4043,16 +4230,40 @@ async def solve(session: taskbridge.Session) -> str:
         check_report = await engineering_guard.reverify_registered_checks(
             session, guard_state, target_paths
         )
+    uncovered_reqs = (
+        _uncovered_hard_requirements(
+            session.instruction, guard_state, check_report
+        )
+        if type(verifier) is Agent
+        else []
+    )
     checks_certified_ok = bool(
         isinstance(check_report, dict)
         and check_report.get("checks")
         and check_report.get("ok")
+        and all(
+            isinstance(c, dict) and c.get("file_backed", True) is not False
+            for c in check_report["checks"]
+        )
+        and not uncovered_reqs
     )
     v_failed_bash = dict(getattr(verifier, "failed_bash_checks", {}) or {})
     if not v_failed_bash and getattr(verifier, "failed_bash_check", ""):
       v_failed_bash[
           str(getattr(verifier, "failed_bash_cmd", "") or "verifier_script")
       ] = str(getattr(verifier, "failed_bash_check", ""))
+
+    explicit_textual_fail = (
+        verdict_status == "fail"
+        and type(verifier) is Agent
+        and not (isinstance(check_report, dict) and check_report.get("failed_hard"))
+        and not v_failed_bash
+    )
+    pending_objection = (
+        _summarize_verifier_objection(verdict_text)
+        if explicit_textual_fail
+        else ""
+    )
 
     if isinstance(check_report, dict) and check_report.get("failed_hard"):
       failed_lines = "\n".join(
@@ -4084,6 +4295,7 @@ async def solve(session: taskbridge.Session) -> str:
             )
         )
         or (getattr(verifier, "truncated_at_limit", False) and not checks_certified_ok)
+        or (type(verifier) is Agent and bool(uncovered_reqs))
     ):
       await session.log(
           f"[verify round {round_idx}] downgraded unverified/truncated PASS"
@@ -4091,10 +4303,16 @@ async def solve(session: taskbridge.Session) -> str:
       )
       verdict_status = "indeterminate"
       err_note = getattr(verifier, "failed_check_error", "")
-      unverified_exit_reason = (
-          "verifier emitted PASS without completing a valid measured engineering"
-          f" check{f': {err_note}' if err_note else ''}"
-      )
+      if uncovered_reqs and getattr(verifier, "exec_check_calls", 0) > 0:
+        unverified_exit_reason = (
+            "verifier left hard requirement(s) unmeasured: "
+            + ", ".join(uncovered_reqs[:4])
+        )
+      else:
+        unverified_exit_reason = (
+            "verifier emitted PASS without completing a valid measured engineering"
+            f" check{f': {err_note}' if err_note else ''}"
+        )
 
     if (
         not late_changed
@@ -4139,6 +4357,12 @@ async def solve(session: taskbridge.Session) -> str:
       await session.log(
           f"[verify round {round_idx}] skipping repair: {int(left)}s left"
       )
+      if pending_objection:
+        unverified_exit_reason = (
+            "pending verifier FAIL objection could not be repaired before"
+            f" deadline: {pending_objection}"
+        )
+        force_unverified_exit = True
       if target_paths and not audit_ok:
         summary = await _recover_or_disclose_failed_audit_on_low_time(
             session,
@@ -4199,6 +4423,7 @@ async def solve(session: taskbridge.Session) -> str:
       guard_state.in_repair = False
 
     done_ok = bool(repaired and repaired.strip())
+    pre_repair_digests = dict(audit.get("digests") or {})
     summary = await _finalize_post_repair(
         session,
         worker,
@@ -4211,6 +4436,44 @@ async def solve(session: taskbridge.Session) -> str:
         failed_verifier_cmd=getattr(verifier, "failed_bash_cmd", ""),
         failed_verifier_cmds=list(v_failed_bash.keys()),
     )
+    if (
+        pending_objection
+        and round_idx == MAX_VERIFY_ROUNDS
+        and not getattr(guard_state, "last_repair_rolled_back", False)
+    ):
+      post_digests_now = dict(
+          getattr(guard_state, "last_post_repair_digests", None) or {}
+      )
+      rep_after_obj = guard_state.last_check_report
+      uncov_after_obj = _uncovered_hard_requirements(
+          session.instruction, guard_state, rep_after_obj
+      )
+      changed_or_virtual = (not pre_repair_digests) or (
+          bool(post_digests_now) and post_digests_now != pre_repair_digests
+      )
+      verified_obj_fix = bool(
+          done_ok
+          and changed_or_virtual
+          and not uncov_after_obj
+          and (
+              not isinstance(rep_after_obj, dict)
+              or not rep_after_obj.get("checks")
+              or (
+                  rep_after_obj.get("ok")
+                  and all(
+                      isinstance(c, dict)
+                      and c.get("file_backed", True) is not False
+                      for c in rep_after_obj["checks"]
+                  )
+              )
+          )
+      )
+      if not verified_obj_fix:
+        unverified_exit_reason = (
+            "verifier FAIL objection remains unconfirmed after repair: "
+            f"{pending_objection}"
+        )
+        force_unverified_exit = True
     if summary.startswith("Unresolved Hard Engineering Checks"):
       unresolved_bash_failures = []
     elif v_failed_bash and done_ok:
@@ -4222,13 +4485,23 @@ async def solve(session: taskbridge.Session) -> str:
           remaining_bash.append(f"verifier_script: {out_t}")
       unresolved_bash_failures = remaining_bash
 
-  if not is_fast_path:
+  if (
+      not is_fast_path
+      or guard_state.registered_checks
+      or (
+          isinstance(guard_state.last_check_report, dict)
+          and guard_state.last_check_report.get("failed_hard")
+      )
+      or unresolved_bash_failures
+      or unverified_exit_reason
+  ):
     summary = await _finalize_authoritative_summary(
         session,
         worker,
         guard_state,
         summary,
         unverified_reason=unverified_exit_reason,
+        force_unverified=force_unverified_exit,
         unresolved_bash_failures=unresolved_bash_failures,
     )
   return summary or session.final_message
